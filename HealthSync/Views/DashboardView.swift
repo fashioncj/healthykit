@@ -25,11 +25,34 @@ struct HealthPermissionPromptPresentation: Equatable {
 
 struct DashboardView: View {
     @EnvironmentObject private var appState: AppState
+    @State private var isConfirmingClearQueue = false
+    @State private var isClearQueueBlocked = false
 
     private let columns = [
         GridItem(.flexible(), spacing: 16),
         GridItem(.flexible(), spacing: 16)
     ]
+
+    private var initialImportCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("First Apple Health Sync")
+                .font(.headline)
+            Text("Your first sync may take a while. Keep HealthSync open to keep your screen on until it finishes.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            Button {
+                Task { await appState.startInitialImport() }
+            } label: {
+                Label("Keep Screen On & Sync", systemImage: "tray.and.arrow.up.fill")
+            }
+            .buttonStyle(HealthSyncTheme.PrimaryButtonStyle(
+                isBusy: appState.isBusy,
+                gradient: appState.isBusy ? HealthSyncTheme.disabledGradient : HealthSyncTheme.stepsGradient
+            ))
+            .disabled(appState.isBusy)
+        }
+        .healthCardStyle(padding: 16)
+    }
 
     var body: some View {
         NavigationStack {
@@ -59,6 +82,24 @@ struct DashboardView: View {
                             )
                         }
                         .padding(.horizontal, 4)
+
+                        if appState.canStopSync && appState.foregroundSync == nil {
+                            VStack(alignment: .leading, spacing: 12) {
+                                HStack(spacing: 10) {
+                                    ProgressView()
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("Sync in progress")
+                                            .font(.headline)
+                                        Text("Stopping keeps unsent records in the pending queue.")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                StopSyncButton()
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .healthCardStyle(padding: 16)
+                        }
                         
                         if let error = appState.status.lastError ?? appState.lastError {
                             VStack(alignment: .leading, spacing: 8) {
@@ -88,6 +129,10 @@ struct DashboardView: View {
                         if let feedback = appState.actionFeedback {
                             HealthActionFeedbackBanner(feedback: feedback)
                         }
+
+                        if appState.shouldOfferInitialImport && appState.foregroundSync != .initialImport {
+                            initialImportCard
+                        }
                         
                         LazyVGrid(columns: columns, spacing: 16) {
                             MetricCard(
@@ -108,18 +153,22 @@ struct DashboardView: View {
                             
                             MetricCard(
                                 title: "Pending Queue",
-                                value: "\(appState.status.pendingUploadCount)",
+                                value: PendingQueueLabel.records(appState.status.pendingRecordCount),
                                 icon: "tray.and.arrow.up.fill",
                                 iconColor: appState.status.pendingUploadCount > 0 ? HealthSyncTheme.warningOrange : .secondary,
-                                subtitle: appState.status.pendingUploadCount > 0 ? "Retrying network" : "All uploads clear"
+                                subtitle: appState.status.pendingUploadCount > 0
+                                    ? "In \(PendingQueueLabel.batches(appState.status.pendingUploadCount))"
+                                    : "All uploads clear"
                             )
                             
                             MetricCard(
                                 title: "Storage Destination",
-                                value: appState.settings.storageMode == .hostedHealthSync ? "Hosted" : "Custom",
+                                value: appState.settings.storageMode == .hostedHealthSync ? "Hosted"
+                                    : appState.settings.storageMode == .customBackend ? "Custom" : "Not set",
                                 icon: "server.rack",
                                 iconColor: .purple,
-                                subtitle: appState.settings.storageMode == .hostedHealthSync ? "Managed storage" : "Custom backend"
+                                subtitle: appState.settings.uploadDestination.map { UploadConfiguration.host(of: $0) }
+                                    ?? "Choose in Settings"
                             )
                         }
                         
@@ -161,6 +210,10 @@ struct DashboardView: View {
                                 gradient: appState.isBusy ? HealthSyncTheme.disabledGradient : HealthSyncTheme.stepsGradient
                             ))
                             .disabled(appState.isBusy)
+
+                            if appState.status.pendingUploadCount > 0 {
+                                pendingQueueRow
+                            }
                             
                             Divider()
                                 .padding(.vertical, 4)
@@ -290,7 +343,66 @@ struct DashboardView: View {
             }
             .navigationTitle("Dashboard")
             .navigationBarTitleDisplayMode(.inline)
+            .alert("Can’t clear the pending queue", isPresented: $isClearQueueBlocked) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text("A sync or another action started. Try clearing the queue again when it finishes.")
+            }
         }
+    }
+
+    private var pendingQueueRow: some View {
+        let status = appState.status
+        return VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Pending queue")
+                    .font(.subheadline.weight(.semibold))
+                Text("\(PendingQueueLabel.records(status.pendingRecordCount)) in \(PendingQueueLabel.batches(status.pendingUploadCount)) waiting to upload.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) { pendingQueueActions }
+                VStack(alignment: .leading, spacing: 8) { pendingQueueActions }
+            }
+            .controlSize(.large)
+            .disabled(appState.isBusy || appState.isSavingSettings)
+        }
+        .confirmationDialog(
+            "Clear pending queue?",
+            isPresented: $isConfirmingClearQueue,
+            titleVisibility: .visible
+        ) {
+            Button("Discard \(PendingQueueLabel.records(status.pendingRecordCount))", role: .destructive) {
+                Task { @MainActor in
+                    guard !appState.isBusy else {
+                        isClearQueueBlocked = true
+                        return
+                    }
+                    await appState.clearPendingQueue()
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This clears only this iPhone’s queue. Automatic sync won’t recover discarded records. By default, Historical Sync sends new daily summaries for quantity metrics, not the original samples. Queued deletions are lost, so those records stay on the server.")
+        }
+    }
+
+    @ViewBuilder
+    private var pendingQueueActions: some View {
+        Button("Retry uploads") {
+            Task { await appState.retryPendingQueue() }
+        }
+        .buttonStyle(.borderedProminent)
+        .accessibilityIdentifier("retry-pending-queue-button")
+
+        Button("Clear", role: .destructive) {
+            isConfirmingClearQueue = true
+        }
+        .buttonStyle(.bordered)
+        .accessibilityLabel("Clear pending queue")
+        .accessibilityIdentifier("clear-pending-queue-button")
     }
 
     private var healthPermissionPresentation: HealthPermissionPromptPresentation {
@@ -308,6 +420,43 @@ struct DashboardView: View {
         case .warning: HealthSyncTheme.warningOrange
         case .error: HealthSyncTheme.primaryRed
         }
+    }
+}
+
+enum PendingQueueLabel {
+    static func records(_ count: Int) -> String {
+        "\(count.formatted()) \(count == 1 ? "record" : "records")"
+    }
+
+    static func batches(_ count: Int) -> String {
+        "\(count.formatted()) \(count == 1 ? "batch" : "batches")"
+    }
+}
+
+/// Shown while a sync or backfill runs; cancels it through `AppState.stopSync()`.
+struct StopSyncButton: View {
+    @EnvironmentObject private var appState: AppState
+
+    var body: some View {
+        Button {
+            Task { await appState.stopSync() }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "stop.circle.fill")
+                Text(appState.isStoppingSync ? "Stopping…" : "Stop sync")
+            }
+            .font(.headline.weight(.semibold))
+            .foregroundStyle(HealthSyncTheme.primaryRed)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 12)
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(HealthSyncTheme.primaryRed.opacity(0.12))
+            )
+        }
+        .buttonStyle(.plain)
+        .disabled(appState.isStoppingSync)
+        .accessibilityIdentifier("stop-sync-button")
     }
 }
 

@@ -1,17 +1,14 @@
-# HealthSync Persistent Backend
+# Self-hosted HealthSync API
 
-This backend stores HealthSync uploads in Postgres and exposes read APIs for synced metrics, workouts, and sync batches.
+This FastAPI service stores uploads in Postgres and exposes read APIs for metrics, workouts, and sync batches. It is separate from the [official hosted API](../cloudflare/README.md).
 
 For the public walkthroughs, see [server setup](https://healthysync.app/docs/self-hosting), [operations](https://healthysync.app/docs/operations), and [agent access](https://healthysync.app/docs/agent-access).
 
-The iOS app already sends the correct request shape:
+To implement your own receiver, see the [upload contract](UPLOAD_API.md).
 
-```text
-POST /api/apple-health/sync
-Authorization: Bearer <API_TOKEN>
-```
+## Local Docker Compose setup
 
-## Local Or Self-Hosted Setup
+Run from the repository root. You need Docker with Compose and Python 3.11+ for the token helper.
 
 1. Copy the environment template:
 
@@ -26,25 +23,22 @@ python3 -m backend.scripts.generate_token
 python3 -m backend.scripts.generate_token
 ```
 
-3. In `.env`, replace only these local Docker values: `POSTGRES_PASSWORD`, `API_TOKEN`, and `TOKEN_HASH_SECRET`. Paste the first token as `API_TOKEN`, paste the second token as `TOKEN_HASH_SECRET`, and set `POSTGRES_PASSWORD` to a local database password.
+3. In `.env`, set a URL-safe `POSTGRES_PASSWORD` and use the two generated values for `API_TOKEN` and `TOKEN_HASH_SECRET`, respectively. Keep `.env` out of version control.
 
-4. Start Postgres and the API:
+4. Start Postgres and the API. The API applies the database migrations on startup:
 
 ```bash
-docker compose up --build
+docker compose up --build -d
+curl --fail --retry 10 --retry-connrefused http://127.0.0.1:8080/health
 ```
 
-The API runs on:
+The health check should return `{"ok":true}`. If it does not, check `docker compose logs api db` for startup errors.
 
-```text
-http://127.0.0.1:8080
-```
+Enter `http://127.0.0.1:8080` and `API_TOKEN` in HealthSync settings on the iOS simulator. For a real iPhone, use an HTTPS URL reachable from the phone, or use your Mac's LAN address for same-Wi-Fi testing.
 
-For an iOS simulator, enter `http://127.0.0.1:8080` in HealthSync settings. For a real iPhone, use an HTTPS URL reachable from the phone, or use your Mac's LAN address for same-Wi-Fi testing.
+## Managed Postgres setup
 
-## Managed Postgres Setup
-
-Use this path for Supabase, Neon, or another hosted Postgres database.
+Use PostgreSQL 15 or later and a role that can create and migrate objects in the `public` schema. On Supabase, use the `postgres` role for migrations so the schema hardening can apply its grants and row-level security rules. Standard PostgreSQL does not need Supabase roles.
 
 1. Create a Postgres database with your provider.
 2. Copy the provider's Postgres connection string.
@@ -78,9 +72,9 @@ uvicorn backend.main:app --host 0.0.0.0 --port 8080
 
 For production iPhone sync, deploy this API behind HTTPS and enter the deployed base URL plus `API_TOKEN` in HealthSync settings.
 
-## Hosted Supabase Mode
+## Optional workspace provisioning
 
-Use this path when HealthSync should provision separate hosted workspaces with app ingest tokens and private read-only agent tokens. User data is stored in Supabase Postgres through this FastAPI backend. Apps and agents never receive Supabase credentials.
+Enable this mode if your FastAPI deployment should issue workspace-scoped ingest tokens and read-only agent tokens. Apps and agents never receive database credentials.
 
 Set the hosted environment:
 
@@ -98,6 +92,10 @@ Run migrations and start the API:
 alembic upgrade head
 uvicorn backend.main:app --host 0.0.0.0 --port 8080
 ```
+
+When upgrading an existing optional workspace deployment to `20261118_0006`, stop old API instances before running the migration, then start the new code. The migration keeps only the newest active agent token per workspace if older rotations left duplicates. The new unique index is incompatible with the old insert-before-revoke rotation code.
+
+Before upgrading an existing backend to revision `20261124_0007`, run `alembic upgrade head` before starting the new API code. This migration is required even when route sync is never enabled: workspace reset/deletion handlers reference the new route tables and will fail if those tables are absent.
 
 Provision a workspace:
 
@@ -127,6 +125,9 @@ The migration creates:
 - `sync_batches`
 - `health_metrics`
 - `health_workouts`
+- `health_workout_routes`
+- `health_workout_route_parts`
+- `health_workout_route_exports`
 
 Metric and workout rows are unique by `workspace_id`, `device_id`, and HealthKit record `id`, so app retries are safe without mixing hosted workspaces. Incremental deletion requests use the same workspace/device scope and are idempotent.
 

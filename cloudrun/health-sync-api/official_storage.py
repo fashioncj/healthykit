@@ -39,7 +39,9 @@ class CloudBaseStorage:
         # Official routes are sync FastAPI worker threads; HTTP I/O stays on its event loop.
         return from_thread.run(self.gateway.rpc, name, args)
 
-    def persist_sync_payload(self, db, payload, app_version, workspace_id):
+    def persist_sync_payload(self, db, payload, app_version, workspace_id, *, self_hosted):
+        if not self_hosted:
+            raise HTTPException(403, 'Workspace unavailable')
         self._owner(workspace_id)
         try:
             data = Batch.model_validate(payload.model_dump(mode='json')).model_dump(mode='json')

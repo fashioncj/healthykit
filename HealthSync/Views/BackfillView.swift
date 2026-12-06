@@ -6,6 +6,8 @@ struct BackfillView: View {
     @State private var endDate = Date()
     @State private var dataMode: BackfillDataMode = .dailySummary
 
+    private var isBackfilling: Bool { appState.foregroundSync == .historical }
+
     var body: some View {
         ScrollView {
             VStack(spacing: 24) {
@@ -58,38 +60,16 @@ struct BackfillView: View {
                         DatePicker("End Date", selection: $endDate, displayedComponents: [.date, .hourAndMinute])
                             .font(.subheadline.weight(.medium))
                     }
+                    .disabled(isBackfilling)
                 }
                 .healthCardStyle(padding: 16)
                 
-                // Progress / Action Card
+                // Sync actions
                 VStack(spacing: 16) {
                     let isInvalidRange = endDate <= startDate
                     
-                    if appState.backfillProgress > 0 && appState.isBusy {
-                        VStack(spacing: 12) {
-                            HStack {
-                                Text("Backfill in progress...")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.primary)
-                                Spacer()
-                                Text("\(Int(appState.backfillProgress * 100))%")
-                                    .font(.subheadline.weight(.bold).monospaced())
-                                    .foregroundStyle(HealthSyncTheme.primaryBlue)
-                            }
-                            
-                            ProgressView(value: appState.backfillProgress)
-                                .tint(HealthSyncTheme.stepsGradient)
-                                .scaleEffect(x: 1, y: 1.5, anchor: .center)
-                                .clipShape(RoundedRectangle(cornerRadius: 4))
-                            
-                            HStack(spacing: 6) {
-                                PulsingDot(color: HealthSyncTheme.primaryBlue)
-                                Text("Uploading selected data...")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        .padding(.vertical, 8)
+                    if appState.actionFeedback == .syncStopped && !appState.isBusy {
+                        HealthActionFeedbackBanner(feedback: .syncStopped)
                     } else if let backfillError = appState.backfillError, !appState.isBusy {
                         HStack(spacing: 12) {
                             ZStack {
@@ -147,32 +127,64 @@ struct BackfillView: View {
                         )
                     }
                     
-                    Button {
-                        Task { await appState.backfill(start: startDate, end: endDate, mode: dataMode) }
-                    } label: {
-                        HStack {
-                            if appState.isBusy {
-                                ProgressView()
-                                    .tint(.white)
-                            } else {
-                                Image(systemName: "tray.and.arrow.up.fill")
-                                Text("Sync Selected Range")
+                    if !isBackfilling {
+                        Text("Keep HealthSync open while it syncs. Your screen will stay on until the sync finishes.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                        if let request = appState.resumableBackfillRequest {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("Interrupted Historical Sync")
+                                    .font(.subheadline.weight(.bold))
+                                Text("\(request.start.formatted(date: .abbreviated, time: .omitted)) – \(request.end.formatted(date: .abbreviated, time: .omitted)) · \(request.mode.label)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Text("Resumes with the saved selection of \(request.selectedTypes.count) Health data types.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Button {
+                                    Task { await appState.resumeBackfill() }
+                                } label: {
+                                    Label("Resume Previous Sync", systemImage: "arrow.clockwise")
+                                }
+                                .buttonStyle(HealthSyncTheme.PrimaryButtonStyle(
+                                    isBusy: appState.isBusy,
+                                    gradient: !appState.canResumeBackfill || appState.isBusy ? HealthSyncTheme.disabledGradient : HealthSyncTheme.heartGradient
+                                ))
+                                .disabled(!appState.canResumeBackfill || appState.isBusy)
+                                if let reason = appState.backfillResumeUnavailableReason {
+                                    Text(reason)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
                             }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
+
+                        Button {
+                            Task { await appState.backfill(start: startDate, end: endDate, mode: dataMode) }
+                        } label: {
+                            Label("Keep Screen On & Sync", systemImage: "tray.and.arrow.up.fill")
+                        }
+                        .buttonStyle(HealthSyncTheme.PrimaryButtonStyle(
+                            isBusy: appState.isBusy,
+                            gradient: isInvalidRange || appState.isBusy ? HealthSyncTheme.disabledGradient : HealthSyncTheme.heartGradient
+                        ))
+                        .disabled(isInvalidRange || appState.isBusy)
                     }
-                    .buttonStyle(HealthSyncTheme.PrimaryButtonStyle(
-                        isBusy: appState.isBusy,
-                        gradient: isInvalidRange || appState.isBusy ? HealthSyncTheme.disabledGradient : HealthSyncTheme.heartGradient
-                    ))
-                    .disabled(isInvalidRange || appState.isBusy)
-                    
+
+                    if appState.canStopSync && appState.foregroundSync == nil {
+                        StopSyncButton()
+                    }
+
                     if isInvalidRange {
                         Text("End date must be strictly after start date")
                             .font(.caption)
                             .foregroundStyle(HealthSyncTheme.primaryRed)
                     }
                 }
-                .healthCardStyle(padding: 16)
+                .healthCardStyle(padding: isBackfilling ? 0 : 16)
                 
                 Spacer()
             }
@@ -181,5 +193,17 @@ struct BackfillView: View {
         .background(HealthSyncTheme.backgroundGradient.ignoresSafeArea())
         .navigationTitle("Historical Sync")
         .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: appState.resumableBackfillRequest) { _, request in
+            guard let request else { return }
+            startDate = request.start
+            endDate = request.end
+            dataMode = request.mode
+        }
+        .task {
+            guard let request = appState.resumableBackfillRequest else { return }
+            startDate = request.start
+            endDate = request.end
+            dataMode = request.mode
+        }
     }
 }

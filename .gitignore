@@ -35,3 +35,8 @@ private/
 *.sqlite-*
 *.db
 .sync-work/
+.healthsync-backups/
+.wrangler/
+supabase/.temp/
+cloudflare/.dev.vars*
+cloudflare/worker-configuration.d.ts

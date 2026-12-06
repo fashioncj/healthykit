@@ -1,5 +1,6 @@
 import XCTest
 import HealthKit
+import SwiftUI
 @testable import HealthSync
 
 final actor SyncEngineTestsStore: BatchPersisting {
@@ -22,7 +23,7 @@ final actor SyncEngineTestsStore: BatchPersisting {
         batches[index].lastError = nil
     }
 
-    func markBatchFailed(id: UUID, errorMessage: String) async throws {
+    func markBatchFailed(id: UUID, errorMessage: String, attemptedAt: Date) async throws {
         guard let index = batches.firstIndex(where: { $0.id == id }) else { return }
         batches[index].attemptCount += 1
         batches[index].lastError = errorMessage
@@ -53,6 +54,21 @@ final actor SucceedingUploader: SyncUploading {
     func upload(batch: SyncBatch, configuration: UploadConfiguration) async throws -> UploadResult {
         uploadedIDs.append(batch.id)
         return UploadResult(ok: true, received: batch.payload.metrics.count + batch.payload.workouts.count, duplicates: 0)
+    }
+}
+
+private actor DestinationRecordingUploader: SyncUploading {
+    struct Receipt: Equatable {
+        let destination: String
+        let recordIDs: [String]
+    }
+
+    private(set) var receipts: [Receipt] = []
+
+    func upload(batch: SyncBatch, configuration: UploadConfiguration) async throws -> UploadResult {
+        let recordIDs = batch.payload.metrics.map(\.id)
+        receipts.append(Receipt(destination: configuration.destination, recordIDs: recordIDs))
+        return UploadResult(ok: true, received: recordIDs.count, duplicates: 0)
     }
 }
 
@@ -113,11 +129,30 @@ final actor PausingUploader: SyncUploading {
     }
 }
 
+/// Holds every upload open until the calling task is cancelled, like a stalled request.
+final actor StallingUploader: SyncUploading {
+    private(set) var attempts = 0
+    private var startWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func upload(batch: SyncBatch, configuration: UploadConfiguration) async throws -> UploadResult {
+        attempts += 1
+        startWaiters.forEach { $0.resume() }
+        startWaiters.removeAll()
+        try await Task.sleep(nanoseconds: 60_000_000_000)
+        return UploadResult(ok: true, received: batch.payload.metrics.count, duplicates: 0)
+    }
+
+    func waitUntilUploadStarts() async {
+        if attempts > 0 { return }
+        await withCheckedContinuation { startWaiters.append($0) }
+    }
+}
+
 final class SyncEngineTests: XCTestCase {
     func testNegativeAcknowledgementKeepsBatchQueued() async throws {
         let store = SyncEngineTestsStore()
         let engine = SyncEngine(store: store, uploader: NegativeAcknowledgementUploader())
-        let batch = try await engine.queue(payload: .empty(deviceID: "device", dateRange: SyncDateRange(start: .distantPast, end: .distantPast), timezone: "UTC"))
+        let batch = try await engine.queue(payload: .empty(deviceID: "device", dateRange: SyncDateRange(start: .distantPast, end: .distantPast), timezone: "UTC"), destination: "https://example.com")
         let result = await engine.uploadPending(configuration: UploadConfiguration(baseURL: "https://example.com", token: "token", deviceID: "device", appVersion: "1.0"))
         let pending = try await store.pendingBatches()
         XCTAssertEqual(result.failedCount, 1)
@@ -128,7 +163,7 @@ final class SyncEngineTests: XCTestCase {
         let store = SyncEngineTestsStore()
         let uploader = SucceedingUploader()
         let engine = SyncEngine(store: store, uploader: uploader)
-        _ = try await engine.queue(payload: .empty(deviceID: "device", dateRange: SyncDateRange(start: .distantPast, end: .distantPast), timezone: "UTC"))
+        _ = try await engine.queue(payload: .empty(deviceID: "device", dateRange: SyncDateRange(start: .distantPast, end: .distantPast), timezone: "UTC"), destination: "https://example.com")
         let task = Task {
             withUnsafeCurrentTask { $0?.cancel() }
             return await engine.uploadPending(configuration: UploadConfiguration(baseURL: "https://example.com", token: "token", deviceID: "device", appVersion: "1.0"))
@@ -141,9 +176,46 @@ final class SyncEngineTests: XCTestCase {
         XCTAssertEqual(pending.first?.attemptCount, 0)
     }
 
+    func testStopDuringUploadEndsPromptlyAndLeavesEveryBatchQueued() async throws {
+        let store = SyncEngineTestsStore()
+        let uploader = StallingUploader()
+        let engine = SyncEngine(store: store, uploader: uploader)
+        for _ in 0..<3 {
+            _ = try await engine.queue(payload: .empty(deviceID: "device", dateRange: SyncDateRange(start: .distantPast, end: .distantPast), timezone: "UTC"), destination: "https://example.com")
+        }
+        let startedAt = Date()
+        let task = Task {
+            await engine.uploadPending(configuration: UploadConfiguration(baseURL: "https://example.com", token: "token", deviceID: "device", appVersion: "1.0"))
+        }
+        await uploader.waitUntilUploadStarts()
+        task.cancel()
+        let result = await task.value
+
+        XCTAssertLessThan(Date().timeIntervalSince(startedAt), 10)
+        XCTAssertEqual(result.uploadedCount, 0)
+        XCTAssertEqual(result.messages, ["Sync cancelled. Queued uploads will retry."])
+        let attempts = await uploader.attempts
+        XCTAssertEqual(attempts, 1)
+        let pending = try await store.pendingBatches()
+        XCTAssertEqual(pending.count, 3)
+        XCTAssertTrue(pending.allSatisfy { $0.attemptCount == 0 && $0.lastError == nil })
+    }
+
     func testBusyOperationRejectsSecondStart() {
         XCTAssertTrue(BusyOperation.canStart(isBusy: false))
         XCTAssertFalse(BusyOperation.canStart(isBusy: true))
+    }
+
+    func testPendingSyncIsDroppedOnlyForUserStop() async {
+        XCTAssertFalse(BusyOperation.shouldRerunPendingSync(hasWaiters: false, stopRequested: false))
+        XCTAssertTrue(BusyOperation.shouldRerunPendingSync(hasWaiters: true, stopRequested: false))
+
+        await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            XCTAssertTrue(Task.isCancelled)
+            XCTAssertTrue(BusyOperation.shouldRerunPendingSync(hasWaiters: true, stopRequested: false))
+            XCTAssertFalse(BusyOperation.shouldRerunPendingSync(hasWaiters: true, stopRequested: true))
+        }.value
     }
 
     func testFailedUploadKeepsBatchQueuedForRetry() async throws {
@@ -155,7 +227,7 @@ final class SyncEngineTests: XCTestCase {
             timezone: "Asia/Kolkata"
         )
 
-        let batch = try await engine.queue(payload: payload)
+        let batch = try await engine.queue(payload: payload, destination: "https://example.com")
         let result = await engine.uploadPending(
             configuration: UploadConfiguration(baseURL: "https://example.com", token: "secret-token", deviceID: "device-123", appVersion: "1.0")
         )
@@ -178,7 +250,7 @@ final class SyncEngineTests: XCTestCase {
             timezone: "Asia/Kolkata"
         )
 
-        let batch = try await engine.queue(payload: payload)
+        let batch = try await engine.queue(payload: payload, destination: "https://example.com")
         _ = await engine.uploadPending(
             configuration: UploadConfiguration(baseURL: "https://example.com", token: "secret-token", deviceID: "device-123", appVersion: "1.0")
         )
@@ -211,8 +283,8 @@ final class SyncEngineTests: XCTestCase {
             dateRange: SyncDateRange(start: currentStart, end: Date(timeIntervalSince1970: 120)),
             timezone: "Asia/Kolkata"
         )
-        let staleBatch = try await engine.queue(payload: stalePayload)
-        let currentBatch = try await engine.queue(payload: currentPayload)
+        let staleBatch = try await engine.queue(payload: stalePayload, destination: "https://example.com")
+        let currentBatch = try await engine.queue(payload: currentPayload, destination: "https://example.com")
 
         let result = await engine.uploadQueuedBatch(
             currentBatch,
@@ -237,7 +309,7 @@ final class SyncEngineTests: XCTestCase {
             timezone: "Asia/Kolkata"
         )
 
-        _ = try await engine.queue(payload: payload)
+        _ = try await engine.queue(payload: payload, destination: "https://example.com")
         _ = await engine.uploadPending(
             configuration: UploadConfiguration(baseURL: "https://example.com", token: "secret-token", deviceID: "device-123", appVersion: "1.0")
         )
@@ -257,7 +329,7 @@ final class SyncEngineTests: XCTestCase {
             timezone: "Asia/Kolkata"
         )
 
-        try await engine.queue(payload: payload)
+        try await engine.queue(payload: payload, destination: "https://example.com")
         let firstRun = Task {
             await engine.uploadPending(
                 configuration: UploadConfiguration(baseURL: "https://example.com", token: "secret-token", deviceID: "device-123", appVersion: "1.0")
@@ -399,13 +471,27 @@ final class BackfillSyncTests: XCTestCase {
         let start = calendar.date(from: DateComponents(year: 2026, month: 1, day: 1))!
         let end = calendar.date(from: DateComponents(year: 2026, month: 3, day: 17))!
 
-        let chunks = BackfillSync.chunks(start: start, end: end)
+        let chunks = BackfillSync.chunks(start: start, end: end, calendar: calendar)
 
         XCTAssertEqual(chunks.count, 3)
         XCTAssertEqual(chunks[0].start, start)
         XCTAssertEqual(chunks[0].end, calendar.date(from: DateComponents(year: 2026, month: 1, day: 31))!)
         XCTAssertEqual(chunks[1].end, calendar.date(from: DateComponents(year: 2026, month: 3, day: 2))!)
         XCTAssertEqual(chunks[2].end, end)
+    }
+
+    func testBackfillChunkBoundariesStayAtLocalMidnightAcrossDaylightSaving() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "America/Los_Angeles")!
+        let start = calendar.date(from: DateComponents(year: 2026, month: 2, day: 20, hour: 15))!
+        let end = calendar.date(from: DateComponents(year: 2026, month: 4, day: 12, hour: 9))!
+        let chunks = BackfillSync.chunks(start: start, end: end, calendar: calendar)
+        XCTAssertEqual(chunks.count, 2)
+        XCTAssertEqual(chunks.first?.start, start)
+        let boundary = calendar.date(from: DateComponents(year: 2026, month: 3, day: 22))!
+        XCTAssertEqual(chunks.first?.end, boundary)
+        XCTAssertEqual(chunks.last?.start, boundary)
+        XCTAssertEqual(chunks.last?.end, end)
     }
 }
 
@@ -425,8 +511,11 @@ private actor MaintenanceHealthReader: HealthKitSyncReading {
     var incremental: HealthKitIncrementalResult
     var raw: HealthKitFetchResult = .empty
     var readError = false
+    var historyPages: [HealthKitHistoryPage] = []
+    var historyFailureAfterPageCount: Int?
     private(set) var rawRequests: [(Set<HealthDataType>, Date, Date)] = []
     private(set) var receivedAnchors: [[HealthDataType: String]] = []
+    private(set) var receivedHistoryPageAnchors: [[HealthDataType: String]] = []
 
     init(incremental: HealthKitIncrementalResult = HealthKitIncrementalResult(fetchResult: .empty, anchors: [:], deletions: [])) {
         self.incremental = incremental
@@ -437,11 +526,47 @@ private actor MaintenanceHealthReader: HealthKitSyncReading {
         readError = fail
     }
 
+    func setHistoryPages(_ pages: [HealthKitHistoryPage], failAfterPageCount: Int? = nil) {
+        historyPages = pages
+        historyFailureAfterPageCount = failAfterPageCount
+    }
+
     func fetchIncremental(types: Set<HealthDataType>, anchors: [HealthDataType: String]) async throws -> HealthKitIncrementalResult {
         receivedAnchors.append(anchors)
         let result = incremental
         incremental = HealthKitIncrementalResult(fetchResult: .empty, anchors: [:], deletions: [])
         return result
+    }
+
+    func forEachIncrementalPage(
+        types: Set<HealthDataType>, anchors: [HealthDataType: String],
+        consume: (HealthKitHistoryPage) async throws -> Void
+    ) async throws {
+        receivedHistoryPageAnchors.append(anchors)
+        guard !historyPages.isEmpty else {
+            let result = try await fetchIncremental(types: types, anchors: anchors)
+            try await consume(HealthKitHistoryPage(
+                fetchResult: result.fetchResult,
+                deletions: result.deletions,
+                anchors: result.anchors,
+                completedTypes: types
+            ))
+            return
+        }
+
+        var shouldEmit = anchors.isEmpty
+        let startingAnchor = anchors.values.first
+        var emittedCount = 0
+        for page in historyPages {
+            guard !types.isDisjoint(with: page.completedTypes.union(page.anchors.keys)) else { continue }
+            if !shouldEmit {
+                if let startingAnchor, page.anchors.values.contains(startingAnchor) { shouldEmit = true }
+                continue
+            }
+            try await consume(page)
+            emittedCount += 1
+            if emittedCount == historyFailureAfterPageCount { throw URLError(.timedOut) }
+        }
     }
 
     func fetchSamples(types: Set<HealthDataType>, start: Date, end: Date) async throws -> HealthKitFetchResult {
@@ -484,6 +609,29 @@ final class IncrementalMaintenanceTests: XCTestCase {
         }, categorySamples: [], sleepSamples: [], workoutSamples: [])
     }
 
+    func testStopCancelsIncrementalRunMidUploadWithoutMarkingBatchesFailed() async throws {
+        let store = try SQLiteLocalStore(url: databaseURL())
+        let reader = MaintenanceHealthReader(incremental: HealthKitIncrementalResult(
+            fetchResult: samples(205), anchors: [.stepCount: "after-read"], deletions: []))
+        let uploader = StallingUploader()
+        let runner = IncrementalSyncRunner(store: store, reader: reader, uploader: uploader)
+        let startedAt = Date()
+        let task = Task {
+            try await runner.run(types: [.stepCount], configuration: configuration, now: now, calendar: calendar)
+        }
+        await uploader.waitUntilUploadStarts()
+        task.cancel()
+        let result = await task.result
+
+        XCTAssertLessThan(Date().timeIntervalSince(startedAt), 10)
+        XCTAssertThrowsError(try result.get()) { XCTAssertTrue($0 is CancellationError, "\($0)") }
+        let attempts = await uploader.attempts
+        XCTAssertEqual(attempts, 1)
+        let pending = try await store.pendingBatches()
+        XCTAssertEqual(pending.map(\.payload.metrics.count).sorted(), [5, 100, 100])
+        XCTAssertTrue(pending.allSatisfy { $0.attemptCount == 0 })
+    }
+
     func testFreshDeletionSuppressesOldAdditionWhileRetainingUnrelatedQueuedData() async throws {
         let url = databaseURL()
         let store = try SQLiteLocalStore(url: url)
@@ -491,7 +639,7 @@ final class IncrementalMaintenanceTests: XCTestCase {
         let oldPayload = try HealthNormalizer().payload(deviceID: configuration.deviceID,
             dateRange: SyncDateRange(start: now, end: now), timezone: "UTC",
             quantitySamples: oldSamples.quantitySamples, sleepSamples: [], workoutSamples: [])
-        try await store.enqueueBatch(SyncBatch(payload: oldPayload, attemptCount: 2))
+        try await store.enqueueBatch(SyncBatch(payload: oldPayload, destination: "https://example.com", attemptCount: 2))
         let deletedID = oldPayload.metrics[0].id
         let reader = MaintenanceHealthReader(incremental: HealthKitIncrementalResult(fetchResult: .empty,
             anchors: [.heartRate: "after-delete"], deletions: [HealthRecordDeletion(id: deletedID, kind: .metric)]))
@@ -507,7 +655,7 @@ final class IncrementalMaintenanceTests: XCTestCase {
         XCTAssertEqual(pending.flatMap { $0.payload.deletions }.map(\.id), [deletedID])
         let uploader = MaintenanceUploader()
         try await IncrementalSyncRunner(store: reopened, reader: MaintenanceHealthReader(), uploader: uploader)
-            .run(types: [.heartRate], configuration: configuration, now: now, calendar: calendar)
+            .run(types: [.heartRate], configuration: configuration, now: now.addingTimeInterval(15 * 60), calendar: calendar)
         let retried = await uploader.payloads
         XCTAssertFalse(retried.flatMap(\.metrics).contains { $0.id == deletedID })
         let remaining = try await reopened.pendingBatches()
@@ -519,7 +667,7 @@ final class IncrementalMaintenanceTests: XCTestCase {
         let old = samples(1).quantitySamples[0]
         let oldPayload = try HealthNormalizer().payload(deviceID: configuration.deviceID,
             dateRange: SyncDateRange(start: now, end: now), timezone: "UTC", quantitySamples: [old], sleepSamples: [], workoutSamples: [])
-        try await store.enqueueBatch(SyncBatch(payload: oldPayload, attemptCount: 2))
+        try await store.enqueueBatch(SyncBatch(payload: oldPayload, destination: "https://example.com", attemptCount: 2))
         let newer = HealthQuantitySampleDTO(uuid: old.uuid, type: old.type, value: 999, unit: old.unit,
             startAt: old.startAt, endAt: old.endAt, sourceName: old.sourceName,
             sourceBundleIdentifier: old.sourceBundleIdentifier, metadata: [:])
@@ -533,10 +681,261 @@ final class IncrementalMaintenanceTests: XCTestCase {
         XCTAssertEqual(payloads.flatMap(\.metrics).map(\.value), [999])
     }
 
+    @MainActor
+    func testInitialImportReportsProgressAsBatchesAreAcknowledged() async throws {
+        let store = try SQLiteLocalStore(url: databaseURL())
+        let reader = MaintenanceHealthReader(incremental: HealthKitIncrementalResult(
+            fetchResult: samples(150), anchors: [.heartRate: "saved-anchor"], deletions: []))
+        let uploader = MaintenanceUploader()
+        var progress: [Double] = []
+        try await IncrementalSyncRunner(store: store, reader: reader, uploader: uploader)
+            .run(types: [.heartRate], configuration: configuration, now: now, calendar: calendar) {
+                progress.append($0)
+            }
+
+        XCTAssertEqual(progress, [0.25, 0.5, 0.75, 1])
+        let payloads = await uploader.payloads
+        XCTAssertEqual(payloads.map(\.metrics.count), [100, 50])
+    }
+
+    func testInitialImportRetryDrainsEveryQueuedBatch() async throws {
+        let url = databaseURL()
+        let store = try SQLiteLocalStore(url: url)
+        let reader = MaintenanceHealthReader(incremental: HealthKitIncrementalResult(
+            fetchResult: samples(450), anchors: [.heartRate: "saved-anchor"], deletions: []))
+        do {
+            try await IncrementalSyncRunner(store: store, reader: reader, uploader: MaintenanceUploader(fails: true))
+                .run(types: [.heartRate], configuration: configuration, now: now, calendar: calendar, isInitialImport: true)
+            XCTFail("An unacknowledged import must fail")
+        } catch {}
+
+        let foreign = SyncBatch(
+            payload: .empty(deviceID: configuration.deviceID, dateRange: SyncDateRange(start: now, end: now), timezone: "UTC"),
+            destination: "https://other.example"
+        )
+        try await store.enqueueBatch(foreign)
+        let reopened = try SQLiteLocalStore(url: url)
+        let retry = MaintenanceHealthReader()
+        let uploader = MaintenanceUploader()
+        try await IncrementalSyncRunner(store: reopened, reader: retry, uploader: uploader)
+            .run(types: [.heartRate], configuration: configuration, now: now, calendar: calendar, isInitialImport: true)
+
+        let pending = try await reopened.pendingBatches()
+        let acknowledged = await uploader.payloads
+        XCTAssertEqual(pending.map(\.id), [foreign.id])
+        XCTAssertEqual(acknowledged.flatMap(\.metrics).count, 450)
+    }
+
+    func testInterruptedInitialImportResumesFromDurablePageWithoutSkippingOrDuplicatingRecords() async throws {
+        let url = databaseURL()
+        let store = try SQLiteLocalStore(url: url)
+        let firstPage = HealthKitHistoryPage(
+            fetchResult: samples(1), deletions: [], anchors: [.stepCount: "page-1"], completedTypes: []
+        )
+        let secondPage = HealthKitHistoryPage(
+            fetchResult: samples(1), deletions: [], anchors: [.stepCount: "page-2"], completedTypes: [.stepCount]
+        )
+        let interruptedReader = MaintenanceHealthReader()
+        await interruptedReader.setHistoryPages([firstPage, secondPage], failAfterPageCount: 1)
+        let firstUploader = MaintenanceUploader()
+        do {
+            try await IncrementalSyncRunner(store: store, reader: interruptedReader, uploader: firstUploader)
+                .run(types: [.stepCount], configuration: configuration, now: now, calendar: calendar, isInitialImport: true)
+            XCTFail("The synthetic interruption must stop the import after its first staged page")
+        } catch {
+            XCTAssertEqual((error as? URLError)?.code, .timedOut)
+        }
+
+        let reopened = try SQLiteLocalStore(url: url)
+        let checkpoint = try await reopened.historyImportCheckpoints(
+            scopeKey: HistoryImportScope.key(destination: configuration.destination, types: [.stepCount], mode: "initial")
+        )
+        XCTAssertEqual(checkpoint[HealthDataType.stepCount.rawValue]?.anchor, "page-1")
+        XCTAssertFalse(checkpoint[HealthDataType.stepCount.rawValue]?.isComplete ?? true)
+
+        let resumedReader = MaintenanceHealthReader()
+        await resumedReader.setHistoryPages([firstPage, secondPage])
+        let resumedUploader = MaintenanceUploader()
+        try await IncrementalSyncRunner(store: reopened, reader: resumedReader, uploader: resumedUploader)
+            .run(types: [.stepCount], configuration: configuration, now: now.addingTimeInterval(60), calendar: calendar, isInitialImport: true)
+
+        let resumedAnchors = await resumedReader.receivedHistoryPageAnchors
+        XCTAssertEqual(resumedAnchors.first?[.stepCount], "page-1")
+        let firstPayloads = await firstUploader.payloads
+        let resumedPayloads = await resumedUploader.payloads
+        let ids = (firstPayloads + resumedPayloads).flatMap { $0.metrics.map(\.id) }
+        XCTAssertEqual(ids.count, 2)
+        XCTAssertEqual(Set(ids), Set((firstPage.fetchResult.quantitySamples + secondPage.fetchResult.quantitySamples).map { "healthkit:\($0.uuid.uuidString)" }))
+        XCTAssertEqual(Set(ids).count, 2)
+        let finalCheckpoint = try await reopened.historyImportCheckpoints(
+            scopeKey: HistoryImportScope.key(destination: configuration.destination, types: [.stepCount], mode: "initial")
+        )
+        XCTAssertEqual(finalCheckpoint[HealthDataType.stepCount.rawValue]?.anchor, "page-2")
+        XCTAssertTrue(finalCheckpoint[HealthDataType.stepCount.rawValue]?.isComplete ?? false)
+    }
+
+    func testStagedInitialPageSurvivesInterruptionBeforeUploadAndResumes() async throws {
+        let url = databaseURL()
+        let store = try SQLiteLocalStore(url: url)
+        let firstPage = HealthKitHistoryPage(
+            fetchResult: samples(1), deletions: [], anchors: [.stepCount: "page-1"], completedTypes: []
+        )
+        let secondPage = HealthKitHistoryPage(
+            fetchResult: samples(1), deletions: [], anchors: [.stepCount: "page-2"], completedTypes: [.stepCount]
+        )
+        let interruptedReader = MaintenanceHealthReader()
+        await interruptedReader.setHistoryPages([firstPage, secondPage])
+        let interruptedUploader = MaintenanceUploader()
+        do {
+            try await IncrementalSyncRunner(
+                store: store,
+                reader: interruptedReader,
+                uploader: interruptedUploader,
+                afterInitialPageStaged: { throw URLError(.cancelled) }
+            ).run(types: [.stepCount], configuration: configuration, now: now, calendar: calendar, isInitialImport: true)
+            XCTFail("The synthetic interruption must happen before the first page upload")
+        } catch {
+            XCTAssertEqual((error as? URLError)?.code, .cancelled)
+        }
+
+        let stagedBeforeUpload = try await store.pendingBatches()
+        let interruptedUploads = await interruptedUploader.payloads
+        let checkpoint = try await store.historyImportCheckpoints(
+            scopeKey: HistoryImportScope.key(destination: configuration.destination, types: [.stepCount], mode: "initial")
+        )
+        XCTAssertEqual(stagedBeforeUpload.flatMap { $0.payload.metrics.map(\.id) }.count, 1)
+        XCTAssertTrue(interruptedUploads.isEmpty)
+        XCTAssertEqual(checkpoint[HealthDataType.stepCount.rawValue]?.anchor, "page-1")
+        XCTAssertFalse(checkpoint[HealthDataType.stepCount.rawValue]?.isComplete ?? true)
+
+        let reopened = try SQLiteLocalStore(url: url)
+        let resumedReader = MaintenanceHealthReader()
+        await resumedReader.setHistoryPages([firstPage, secondPage])
+        let resumedUploader = MaintenanceUploader()
+        try await IncrementalSyncRunner(store: reopened, reader: resumedReader, uploader: resumedUploader)
+            .run(types: [.stepCount], configuration: configuration, now: now.addingTimeInterval(60), calendar: calendar, isInitialImport: true)
+
+        let uploads = await resumedUploader.payloads
+        let ids = uploads.flatMap { $0.metrics.map(\.id) }
+        let remaining = try await reopened.pendingBatches()
+        XCTAssertEqual(Set(ids), Set((firstPage.fetchResult.quantitySamples + secondPage.fetchResult.quantitySamples).map { "healthkit:\($0.uuid.uuidString)" }))
+        XCTAssertEqual(ids.count, 2)
+        XCTAssertEqual(Set(ids).count, 2)
+        XCTAssertTrue(remaining.isEmpty)
+    }
+
+    func testClearingInitialImportQueueReplaysDiscardedPage() async throws {
+        let store = try SQLiteLocalStore(url: databaseURL())
+        let page = HealthKitHistoryPage(
+            fetchResult: samples(1), deletions: [], anchors: [.stepCount: "end"], completedTypes: [.stepCount]
+        )
+        let reader = MaintenanceHealthReader()
+        await reader.setHistoryPages([page])
+        let runner = IncrementalSyncRunner(
+            store: store, reader: reader, uploader: MaintenanceUploader(),
+            afterInitialPageStaged: { throw URLError(.cancelled) }
+        )
+        do {
+            try await runner.run(types: [.stepCount], configuration: configuration, now: now, calendar: calendar, isInitialImport: true)
+            XCTFail("The staged page should not upload")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .cancelled)
+        }
+        let cleared = try await store.clearPendingBatches()
+        XCTAssertEqual(cleared.records, 1)
+
+        let uploader = MaintenanceUploader()
+        try await IncrementalSyncRunner(store: store, reader: reader, uploader: uploader)
+            .run(types: [.stepCount], configuration: configuration, now: now, calendar: calendar, isInitialImport: true)
+        let anchors = await reader.receivedHistoryPageAnchors
+        let records = await uploader.payloads.flatMap(\.metrics)
+        XCTAssertEqual(anchors, [[:], [:]])
+        XCTAssertEqual(records.map(\.id), page.fetchResult.quantitySamples.map { "healthkit:\($0.uuid.uuidString)" })
+    }
+
+    func testFirstSyncCompletesWhenSelectedTypeIsUnavailable() async throws {
+        let store = try SQLiteLocalStore(url: databaseURL())
+        let reader = MaintenanceHealthReader()
+        await reader.setHistoryPages([
+            HealthKitHistoryPage(fetchResult: .empty, deletions: [], anchors: [:], completedTypes: [.cyclingSpeed]),
+            HealthKitHistoryPage(fetchResult: samples(1), deletions: [], anchors: [.heartRate: "heart-rate"], completedTypes: [.heartRate])
+        ])
+        let uploader = MaintenanceUploader()
+        try await IncrementalSyncRunner(store: store, reader: reader, uploader: uploader)
+            .run(types: [.cyclingSpeed, .heartRate], configuration: configuration, now: now, calendar: calendar, isInitialImport: true)
+        let skipped = try await store.loadAnchor(for: .cyclingSpeed)
+        let saved = try await store.loadAnchor(for: .heartRate)
+        let records = await uploader.payloads.flatMap(\.metrics)
+        let reconciliation = await reader.receivedAnchors
+        XCTAssertEqual(reconciliation, [[.heartRate: "heart-rate"]])
+        XCTAssertNil(skipped)
+        XCTAssertEqual(saved, "heart-rate")
+        XCTAssertEqual(records.count, 1)
+    }
+
+    func testInitialImportStartsFromCompletedGlobalAnchorInsteadOfRereadingHistory() async throws {
+        let store = try SQLiteLocalStore(url: databaseURL())
+        try await store.saveAnchor("completed-anchor", for: .stepCount, destination: configuration.destination)
+        let reader = MaintenanceHealthReader()
+        let uploader = MaintenanceUploader()
+
+        try await IncrementalSyncRunner(store: store, reader: reader, uploader: uploader)
+            .run(types: [.stepCount], configuration: configuration, now: now, calendar: calendar, isInitialImport: true)
+
+        let pageAnchors = await reader.receivedHistoryPageAnchors
+        let incrementalAnchors = await reader.receivedAnchors
+        XCTAssertEqual(pageAnchors, [[.stepCount: "completed-anchor"]])
+        XCTAssertEqual(incrementalAnchors.count, 2)
+        XCTAssertTrue(incrementalAnchors.allSatisfy { $0[.stepCount] == "completed-anchor" })
+    }
+
+    func testInitialImportDoesNotUseGlobalAnchorFromAnotherDestination() async throws {
+        let store = try SQLiteLocalStore(url: databaseURL())
+        let oldDestination = "https://old.example.com"
+        let newConfiguration = UploadConfiguration(
+            baseURL: "https://new.example.com", token: configuration.token,
+            deviceID: configuration.deviceID, appVersion: configuration.appVersion
+        )
+        try await store.setInitialImportCompleted(false)
+        try await store.saveAnchor("old-destination-anchor", for: .stepCount, destination: oldDestination)
+        let page = HealthKitHistoryPage(
+            fetchResult: samples(1), deletions: [], anchors: [.stepCount: "new-destination-anchor"], completedTypes: [.stepCount]
+        )
+        let reader = MaintenanceHealthReader()
+        await reader.setHistoryPages([page])
+
+        try await IncrementalSyncRunner(store: store, reader: reader, uploader: MaintenanceUploader())
+            .run(types: [.stepCount], configuration: newConfiguration, now: now, calendar: calendar, isInitialImport: true)
+
+        let pageAnchors = await reader.receivedHistoryPageAnchors
+        XCTAssertTrue(pageAnchors.first?.isEmpty ?? false)
+        let savedAnchorDestination = try await store.loadAnchorDestination(for: .stepCount)
+        XCTAssertEqual(savedAnchorDestination, newConfiguration.destination)
+    }
+
+    func testPendingOnlyRetrySplitsLegacyBatchesWithoutReadingHealthKit() async throws {
+        let store = try SQLiteLocalStore(url: databaseURL())
+        let legacyPayload = try HealthNormalizer().payload(
+            deviceID: configuration.deviceID, dateRange: SyncDateRange(start: now, end: now), timezone: "UTC",
+            quantitySamples: samples(205).quantitySamples, sleepSamples: [], workoutSamples: []
+        )
+        try await store.enqueueBatch(SyncBatch(payload: legacyPayload, destination: configuration.destination))
+        let reader = MaintenanceHealthReader()
+        let uploader = MaintenanceUploader()
+        let runner = IncrementalSyncRunner(store: store, reader: reader, uploader: uploader)
+
+        try await runner.retryPendingUploads(configuration: configuration, now: now)
+
+        let payloads = await uploader.payloads
+        let reads = await reader.receivedAnchors
+        XCTAssertEqual(payloads.map(\.metrics.count), [100, 100, 5])
+        XCTAssertTrue(reads.isEmpty)
+    }
+
     func testFreshIncrementalIsChunkedBeforeStaleRetryAndAnchorsSurviveRestart() async throws {
         let url = databaseURL()
         let store = try SQLiteLocalStore(url: url)
-        let stale = SyncBatch(payload: .empty(deviceID: configuration.deviceID, dateRange: SyncDateRange(start: .distantPast, end: .distantPast), timezone: "UTC"), attemptCount: 2)
+        let stale = SyncBatch(payload: .empty(deviceID: configuration.deviceID, dateRange: SyncDateRange(start: .distantPast, end: .distantPast), timezone: "UTC"), destination: "https://example.com", attemptCount: 2)
         try await store.enqueueBatch(stale)
         let reader = MaintenanceHealthReader(incremental: HealthKitIncrementalResult(fetchResult: samples(205), anchors: [.stepCount: "new-anchor"], deletions: [HealthRecordDeletion(id: "healthkit:deleted", kind: .metric)]))
         let uploader = MaintenanceUploader()
@@ -571,7 +970,7 @@ final class IncrementalMaintenanceTests: XCTestCase {
         let reopened = try SQLiteLocalStore(url: url)
         let succeeding = MaintenanceUploader()
         let resumedReader = MaintenanceHealthReader()
-        try await IncrementalSyncRunner(store: reopened, reader: resumedReader, uploader: succeeding).run(types: [.heartRate], configuration: configuration, now: now, calendar: calendar)
+        try await IncrementalSyncRunner(store: reopened, reader: resumedReader, uploader: succeeding).run(types: [.heartRate], configuration: configuration, now: now.addingTimeInterval(15 * 60), calendar: calendar)
         let replayed = await succeeding.payloads
         let receivedAnchors = await resumedReader.receivedAnchors
         let remaining = try await reopened.pendingBatches()
@@ -622,7 +1021,7 @@ final class IncrementalMaintenanceTests: XCTestCase {
         let url = databaseURL()
         let store = try SQLiteLocalStore(url: url)
         let batch = SyncBatch(payload: .empty(deviceID: configuration.deviceID,
-            dateRange: SyncDateRange(start: now, end: now), timezone: "UTC"), attemptCount: 2)
+            dateRange: SyncDateRange(start: now, end: now), timezone: "UTC"), destination: "https://example.com", attemptCount: 2)
         try await store.enqueueBatch(batch)
         let reader = MaintenanceHealthReader()
         await reader.setRaw(.empty, fail: true)
@@ -650,7 +1049,7 @@ final class IncrementalMaintenanceTests: XCTestCase {
     func testFailedReconciliationPreservesReadErrorWhenPendingRetryFails() async throws {
         let store = try SQLiteLocalStore(url: databaseURL())
         let batch = SyncBatch(payload: .empty(deviceID: configuration.deviceID,
-            dateRange: SyncDateRange(start: now, end: now), timezone: "UTC"), attemptCount: 2)
+            dateRange: SyncDateRange(start: now, end: now), timezone: "UTC"), destination: "https://example.com", attemptCount: 2)
         try await store.enqueueBatch(batch)
         let reader = MaintenanceHealthReader()
         await reader.setRaw(.empty, fail: true)
@@ -667,27 +1066,63 @@ final class IncrementalMaintenanceTests: XCTestCase {
         let pending = try await store.pendingBatches()
         XCTAssertEqual(pending.map(\.id), [batch.id])
         XCTAssertEqual(pending.first?.attemptCount, 3)
-        try await runner.run(types: [.stepCount], configuration: configuration, now: now.addingTimeInterval(3600), calendar: calendar)
+        try await runner.run(types: [.stepCount], configuration: configuration, now: now.addingTimeInterval(60), calendar: calendar)
         let payloads = await uploader.payloads
         XCTAssertEqual(payloads.map(\.exportID), [batch.payload.exportID])
     }
 
-    func testStaleBacklogAttemptsOnlyOneBatchPerDay() async throws {
-        let store = try SQLiteLocalStore(url: databaseURL())
-        for index in 0..<3 {
-            try await store.enqueueBatch(SyncBatch(payload: .empty(deviceID: configuration.deviceID, dateRange: SyncDateRange(start: now, end: now), timezone: "UTC"), createdAt: now.addingTimeInterval(Double(index)), attemptCount: 2))
+    func testBacklogRetriesMultipleBatchesTheSameDayWithDurableCooldown() async throws {
+        let url = databaseURL()
+        let store = try SQLiteLocalStore(url: url)
+        for index in 0..<4 {
+            try await store.enqueueBatch(SyncBatch(payload: .empty(deviceID: configuration.deviceID, dateRange: SyncDateRange(start: now, end: now), timezone: "UTC"), destination: "https://example.com", createdAt: now.addingTimeInterval(Double(index)), attemptCount: 2))
         }
         let reader = MaintenanceHealthReader()
         let uploader = MaintenanceUploader(fails: true)
         let runner = IncrementalSyncRunner(store: store, reader: reader, uploader: uploader)
         do { try await runner.run(types: [.heartRate], configuration: configuration, now: now, calendar: calendar) } catch {}
-        try await runner.run(types: [.heartRate], configuration: configuration, now: now.addingTimeInterval(3600), calendar: calendar)
-        let firstDay = await uploader.payloads
-        XCTAssertEqual(firstDay.count, 1)
-        do { try await runner.run(types: [.heartRate], configuration: configuration, now: calendar.date(byAdding: .day, value: 1, to: now)!, calendar: calendar) } catch {}
-        let nextDay = await uploader.payloads
-        XCTAssertEqual(nextDay.count, 2)
-        XCTAssertNotEqual(nextDay[0].exportID, nextDay[1].exportID)
+        let firstRun = await uploader.payloads
+        XCTAssertEqual(firstRun.count, 3)
+
+        let reopened = try SQLiteLocalStore(url: url)
+        let succeeding = MaintenanceUploader()
+        let resumed = IncrementalSyncRunner(store: reopened, reader: reader, uploader: succeeding)
+        try await resumed.run(types: [.heartRate], configuration: configuration, now: now.addingTimeInterval(60), calendar: calendar)
+        let secondRun = await succeeding.payloads
+        XCTAssertEqual(secondRun.count, 1)
+        XCTAssertFalse(firstRun.contains { $0.exportID == secondRun.first?.exportID })
+
+        try await resumed.run(types: [.heartRate], configuration: configuration, now: now.addingTimeInterval(15 * 60), calendar: calendar)
+        let recovered = await succeeding.payloads
+        let pending = try await reopened.pendingBatches()
+        XCTAssertEqual(Set(recovered.dropFirst().map(\.exportID)), Set(firstRun.map(\.exportID)))
+        XCTAssertTrue(pending.isEmpty)
+    }
+
+    func testFailedNewUploadStillDrainsOlderQueuedBatches() async throws {
+        let store = try SQLiteLocalStore(url: databaseURL())
+        let payload = SyncPayload.empty(deviceID: configuration.deviceID,
+            dateRange: SyncDateRange(start: .distantPast, end: .distantPast), timezone: "UTC")
+        let unattempted = SyncBatch(payload: payload, destination: configuration.destination, createdAt: .distantPast)
+        let failed = SyncBatch(payload: .empty(deviceID: configuration.deviceID, dateRange: payload.dateRange, timezone: "UTC"),
+            destination: configuration.destination, createdAt: .distantPast, attemptCount: 2)
+        try await store.enqueueBatch(unattempted)
+        try await store.enqueueBatch(failed)
+        let reader = MaintenanceHealthReader(incremental: HealthKitIncrementalResult(fetchResult: samples(1), anchors: [:], deletions: []))
+        let uploader = FailingForDateRangeStartUploader(failingStart: now)
+        let runner = IncrementalSyncRunner(store: store, reader: reader, uploader: uploader)
+
+        do {
+            try await runner.run(types: [.heartRate], configuration: configuration, now: now, calendar: calendar)
+            XCTFail("New upload failure must remain visible")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("old batch failed"))
+        }
+
+        let attempted = await uploader.uploadedIDs
+        let remaining = try await store.pendingBatches()
+        XCTAssertEqual(Array(attempted.dropFirst()), [unattempted.id, failed.id])
+        XCTAssertEqual(remaining.map(\.id), Array(attempted.prefix(1)))
     }
 }
 
@@ -716,7 +1151,7 @@ final class PagedBackfillQueueTests: XCTestCase {
                 let payload = try HealthNormalizer().payload(deviceID: "fixture", dateRange: SyncDateRange(start: start, end: end), timezone: "UTC",
                     quantitySamples: page.quantitySamples, sleepSamples: [], workoutSamples: [])
                 for upload in BackfillSync.uploadPayloads(for: payload) {
-                    let queued = try await engine.queue(payload: upload)
+                    let queued = try await engine.queue(payload: upload, destination: "https://example.com")
                     try BackfillSync.validateUpload(await engine.uploadQueuedBatch(queued, configuration: configuration))
                 }
             }
@@ -733,5 +1168,716 @@ final class PagedBackfillQueueTests: XCTestCase {
         XCTAssertEqual(result.uploadedCount, 1)
         let remaining = try await reopened.pendingBatches()
         XCTAssertTrue(remaining.isEmpty)
+    }
+}
+
+final class UploadDestinationContractTests: XCTestCase {
+    private let hosted = AppSettings.hostedBackendURL
+    private let own = UploadConfiguration(baseURL: "https://mine.example/", token: "token", deviceID: "device", appVersion: "1.0")
+
+    private func emptyPayload() -> SyncPayload {
+        .empty(deviceID: "device", dateRange: SyncDateRange(start: .distantPast, end: .distantPast), timezone: "UTC")
+    }
+
+    private func hrvPayload(_ indices: Range<Int>, date: Date) -> SyncPayload {
+        let metrics = indices.map { index in
+            HealthMetric(
+                id: "synthetic-hrv-\(index)",
+                type: HealthDataType.hrvSDNN.rawValue,
+                value: Double(index),
+                unit: "ms",
+                startAt: date,
+                endAt: date,
+                sourceName: "Synthetic Fixture",
+                sourceBundleID: nil,
+                metadata: [:]
+            )
+        }
+        return SyncPayload(
+            deviceID: "synthetic-device",
+            exportID: UUID(),
+            generatedAt: date,
+            timezone: "UTC",
+            source: "ios-healthkit",
+            schemaVersion: 1,
+            dateRange: SyncDateRange(start: date, end: date),
+            metrics: metrics,
+            workouts: []
+        )
+    }
+
+    func testBatchesOnlyUploadToTheDestinationTheyWereQueuedForAndLogTheHost() async throws {
+        let store = SyncEngineTestsStore()
+        let uploader = SucceedingUploader()
+        let engine = SyncEngine(store: store, uploader: uploader)
+        let hostedBatch = try await engine.queue(payload: emptyPayload(), destination: hosted)
+
+        let pendingRun = await engine.uploadPending(configuration: own)
+        let directRun = await engine.uploadQueuedBatch(hostedBatch, configuration: own)
+
+        let uploadedAfterSwitch = await uploader.uploadedIDs
+        XCTAssertTrue(uploadedAfterSwitch.isEmpty)
+        XCTAssertEqual(pendingRun.uploadedCount, 0)
+        XCTAssertEqual(directRun.failedCount, 1)
+        let stillQueued = try await store.pendingBatches()
+        XCTAssertEqual(stillQueued.map(\.id), [hostedBatch.id])
+
+        let ownBatch = try await engine.queue(payload: emptyPayload(), destination: own.destination)
+        let ownRun = await engine.uploadPending(configuration: own)
+        let uploaded = await uploader.uploadedIDs
+        let logs = await store.logs.map(\.message)
+        XCTAssertEqual(ownRun.uploadedCount, 1)
+        XCTAssertEqual(uploaded, [ownBatch.id])
+        XCTAssertTrue(logs.contains { $0.hasPrefix("Uploaded batch \(ownBatch.payload.exportID.uuidString) to mine.example ") }, "\(logs)")
+        XCTAssertTrue(logs.contains { $0.contains("queued for api.healthysync.app") }, "\(logs)")
+        XCTAssertTrue(logs.contains { $0.hasSuffix("for api.healthysync.app.") && $0.hasPrefix("Queued ") }, "\(logs)")
+    }
+
+    func testIncrementalRetryNeverSendsBatchesQueuedForAnotherDestination() async throws {
+        let store = try SQLiteLocalStore(url: FileManager.default.temporaryDirectory.appendingPathComponent("Destination-\(UUID()).sqlite"))
+        let hostedBatch = SyncBatch(payload: emptyPayload(), destination: hosted)
+        try await store.enqueueBatch(hostedBatch)
+        let uploader = MaintenanceUploader()
+
+        try await IncrementalSyncRunner(store: store, reader: MaintenanceHealthReader(), uploader: uploader)
+            .run(types: [.heartRate], configuration: own)
+
+        let sent = await uploader.payloads
+        let pending = try await store.pendingBatches()
+        XCTAssertTrue(sent.isEmpty)
+        XCTAssertEqual(pending.map(\.id), [hostedBatch.id])
+    }
+
+    func testResumableBackfillQueueAndHRVCheckpointSurviveDestinationSwitchAndRestore() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("DestinationBackfill-\(UUID()).sqlite")
+        let store = try SQLiteLocalStore(url: url)
+        let destinationA = "https://resume-a.example"
+        let destinationB = "https://resume-b.example"
+        let configurationA = UploadConfiguration(baseURL: destinationA, token: "fixture-a", deviceID: "synthetic-device", appVersion: "1.0")
+        let configurationB = UploadConfiguration(baseURL: destinationB, token: "fixture-b", deviceID: "synthetic-device", appVersion: "1.0")
+        let date = Date(timeIntervalSince1970: 1_792_166_400)
+        var settings = AppSettings.default
+        settings.storageMode = .customBackend
+        settings.backendURL = destinationA
+        settings.selectedTypes = [.hrvSDNN]
+        try await store.saveSettings(settings)
+
+        let request = ResumableBackfillRequest(
+            start: date.addingTimeInterval(-86_400),
+            end: date,
+            mode: .rawSamples,
+            selectedTypes: [.hrvSDNN],
+            destination: configurationA.destination,
+            includeWorkoutRoutes: false
+        )
+        try await store.saveResumableBackfillRequest(request)
+        let scopeKey = request.scopeKey
+        let uploader = DestinationRecordingUploader()
+        let engine = SyncEngine(store: store, uploader: uploader)
+
+        _ = try await store.stageHistoryImportPage(
+            hrvPayload(0..<100, date: date),
+            destination: destinationA,
+            scopeKey: scopeKey,
+            checkpoints: [HistoryImportCheckpoint(unit: HealthDataType.hrvSDNN.rawValue, anchor: "after-100", isComplete: false)]
+        )
+        let firstUpload = await engine.uploadPending(configuration: configurationA)
+        XCTAssertEqual(firstUpload.uploadedCount, 1)
+
+        let secondPage = try await store.stageHistoryImportPage(
+            hrvPayload(100..<200, date: date),
+            destination: destinationA,
+            scopeKey: scopeKey,
+            checkpoints: [HistoryImportCheckpoint(unit: HealthDataType.hrvSDNN.rawValue, anchor: "after-200", isComplete: false)]
+        )
+        XCTAssertEqual(secondPage.count, 1)
+        let secondBatchID = try XCTUnwrap(secondPage.first?.id)
+
+        var settingsB = settings
+        settingsB.backendURL = destinationB
+        let changed = try await store.saveDestinationWithDiscardCounts(
+            settingsB, authorization: "binding-b", previousAuthorization: "binding-a"
+        )
+        XCTAssertEqual(changed.batches, 0)
+        let reopened = try SQLiteLocalStore(url: url)
+        let restoredRequest = try await reopened.resumableBackfillRequest()
+        XCTAssertEqual(restoredRequest, request)
+        let savedCheckpoint = try await reopened.historyImportCheckpoints(scopeKey: scopeKey)
+        XCTAssertEqual(savedCheckpoint[HealthDataType.hrvSDNN.rawValue]?.anchor, "after-200")
+        XCTAssertFalse(savedCheckpoint[HealthDataType.hrvSDNN.rawValue]?.isComplete ?? true)
+
+        let engineB = SyncEngine(store: reopened, uploader: uploader)
+        let wrongDestinationRun = await engineB.uploadPending(configuration: configurationB)
+        XCTAssertEqual(wrongDestinationRun.uploadedCount, 0)
+        var pending = try await reopened.pendingBatches()
+        XCTAssertEqual(pending.map(\.id), [secondBatchID])
+        XCTAssertEqual(pending.flatMap { $0.payload.metrics.map(\.id) }, (100..<200).map { "synthetic-hrv-\($0)" })
+
+        let restored = try await reopened.saveDestinationWithDiscardCounts(
+            settings, authorization: "binding-a", previousAuthorization: "binding-b"
+        )
+        XCTAssertEqual(restored.batches, 0)
+        let engineA = SyncEngine(store: reopened, uploader: uploader)
+        let resumedRun = await engineA.uploadPending(configuration: configurationA)
+        XCTAssertEqual(resumedRun.uploadedCount, 1)
+        pending = try await reopened.pendingBatches()
+        XCTAssertTrue(pending.isEmpty)
+
+        _ = try await reopened.stageHistoryImportPage(
+            hrvPayload(200..<205, date: date),
+            destination: destinationA,
+            scopeKey: scopeKey,
+            checkpoints: [HistoryImportCheckpoint(unit: HealthDataType.hrvSDNN.rawValue, anchor: "after-205", isComplete: true)]
+        )
+        let finalRun = await engineA.uploadPending(configuration: configurationA)
+        XCTAssertEqual(finalRun.uploadedCount, 1)
+        let receipts = await uploader.receipts
+        let deliveredIDs = receipts.filter { $0.destination == destinationA }.flatMap(\.recordIDs)
+        XCTAssertEqual(receipts.filter { $0.destination == destinationB }.count, 0)
+        XCTAssertEqual(deliveredIDs, (0..<205).map { "synthetic-hrv-\($0)" })
+        XCTAssertEqual(Set(deliveredIDs).count, 205)
+        let completed = try await reopened.historyImportCheckpoints(scopeKey: scopeKey)
+        XCTAssertEqual(completed[HealthDataType.hrvSDNN.rawValue]?.anchor, "after-205")
+        XCTAssertTrue(completed[HealthDataType.hrvSDNN.rawValue]?.isComplete ?? false)
+
+        try await reopened.clearHistoryImportProgress(scopeKey: scopeKey)
+        let clearedRequest = try await reopened.resumableBackfillRequest()
+        let clearedCheckpoints = try await reopened.historyImportCheckpoints(scopeKey: scopeKey)
+        XCTAssertNil(clearedRequest)
+        XCTAssertTrue(clearedCheckpoints.isEmpty)
+    }
+}
+
+private final class NetworkRecordingURLProtocol: URLProtocol {
+    private static let lock = NSLock()
+    private static var recorded: [String] = []
+    static var requests: [String] { lock.withLock { recorded } }
+    static func reset() { lock.withLock { recorded = [] } }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        Self.lock.withLock { Self.recorded.append(request.url?.absoluteString ?? "") }
+        guard let url = request.url else { return }
+        let body: String
+        switch (url.host, url.path) {
+        case ("stall.example", _): return // The active sync stays in flight until Save stops it.
+        case ("reject.example", _): body = #"{"ok":false,"received":0,"duplicates":0}"#
+        case ("mine.example", _), ("alternate.example", _): body = #"{"ok":true,"received":0,"duplicates":0}"#
+        case ("api.healthysync.app", "/api/hosted/agent-token"):
+            body = #"{"workspace_id":"existing","agent_endpoint":"https://api.healthysync.app/api/agent/health-data","agent_token":"refreshed"}"#
+        case ("api.healthysync.app", "/api/hosted/workspaces/reset"):
+            body = #"{"workspace_id":"replacement","backend_url":"https://api.healthysync.app","agent_endpoint":"https://api.healthysync.app/api/agent/health-data","ingest_token":"replacement-ingest","agent_token":"replacement-agent"}"#
+        default:
+            client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+            return
+        }
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
+private final class MemoryKeychain: TokenProviding {
+    var tokens: [UUID: String] = [:]
+    var uploadAuthorizationKey: String?
+    var hostedIngestToken: String?
+    var hostedAgentToken: String?
+
+    func readUploadToken(id: UUID) -> String? { tokens[id] }
+    func saveUploadToken(_ token: String, id: UUID) { tokens[id] = token }
+    func deleteUploadToken(id: UUID) { tokens[id] = nil }
+    func readUploadAuthorizationKey() -> String? { uploadAuthorizationKey }
+    func saveUploadAuthorizationKey(_ key: String) { uploadAuthorizationKey = key }
+    func readHostedIngestToken() -> String? { hostedIngestToken }
+    func readHostedAgentToken() -> String? { hostedAgentToken }
+    func saveHostedAgentToken(_ token: String) { hostedAgentToken = token }
+}
+
+@MainActor
+final class StorageOptInAppStateTests: XCTestCase {
+    private let customTokenID = UUID()
+
+    override func setUp() {
+        super.setUp()
+        NetworkRecordingURLProtocol.reset()
+    }
+
+    private func databaseURL() -> URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("OptIn-\(UUID()).sqlite")
+    }
+
+    private func makeAppState(databaseURL: URL, keychain: MemoryKeychain = MemoryKeychain()) -> AppState {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [NetworkRecordingURLProtocol.self]
+        return AppState(storeURL: databaseURL, keychain: keychain, apiSession: URLSession(configuration: configuration))
+    }
+
+    private func pendingBatch(for destination: String) -> SyncBatch {
+        SyncBatch(payload: .empty(deviceID: "device", dateRange: SyncDateRange(start: .distantPast, end: .distantPast), timezone: "UTC"),
+                  destination: destination)
+    }
+
+    private func syncReadySettings(mode: StorageMode?, backendURL: String = "") -> AppSettings {
+        var settings = AppSettings.default
+        settings.storageMode = mode
+        settings.backendURL = backendURL
+        settings.customTokenID = mode == .customBackend ? customTokenID : nil
+        settings.hasRequestedHealthPermissions = true
+        // Retry a queued batch without depending on any Health samples on the simulator.
+        settings.selectedTypes = []
+        return settings
+    }
+
+    func testBootstrapRestoresResumableBackfillRequestAndSelection() async throws {
+        let url = databaseURL()
+        let store = try SQLiteLocalStore(url: url)
+        var settings = syncReadySettings(mode: .customBackend, backendURL: "https://api.example.com")
+        settings.selectedTypes = [.heartRate, .stepCount]
+        settings.syncFrequency = .manualOnly
+        settings.hasRequestedHealthPermissions = false
+        try await store.saveSettings(settings)
+        let keychain = MemoryKeychain()
+        keychain.saveUploadToken("test-token", id: customTokenID)
+        let destination = try XCTUnwrap(settings.uploadDestination)
+        var importCalendar = Calendar(identifier: .buddhist)
+        importCalendar.timeZone = TimeZone(identifier: "Asia/Bangkok")!
+        let request = ResumableBackfillRequest(
+            start: Date(timeIntervalSince1970: 1_700_000_000),
+            end: Date(timeIntervalSince1970: 1_702_592_000),
+            mode: .rawSamples,
+            selectedTypes: settings.selectedTypes,
+            destination: destination,
+            includeWorkoutRoutes: false,
+            calendar: importCalendar
+        )
+        try await store.saveResumableBackfillRequest(request)
+
+        let appState = makeAppState(databaseURL: url, keychain: keychain)
+        await appState.bootstrap()
+
+        XCTAssertEqual(appState.resumableBackfillRequest, request)
+        XCTAssertEqual(appState.resumableBackfillRequest?.calendar.identifier, .buddhist)
+        XCTAssertEqual(appState.resumableBackfillRequest?.calendar.timeZone.identifier, "Asia/Bangkok")
+        let savedCalendar = try XCTUnwrap(appState.resumableBackfillRequest?.calendar)
+        XCTAssertEqual(HealthKitManager.aggregateRecordID(type: .stepCount, day: request.start, calendar: savedCalendar),
+                       "healthkit:aggregate:step_count:2566-11-15")
+        XCTAssertTrue(appState.canResumeBackfill)
+        XCTAssertNil(appState.backfillResumeUnavailableReason)
+    }
+
+    func testBootstrapRejectsResumableBackfillAfterSelectedTypesChange() async throws {
+        let url = databaseURL()
+        let store = try SQLiteLocalStore(url: url)
+        var settings = syncReadySettings(mode: .customBackend, backendURL: "https://api.example.com")
+        settings.selectedTypes = [.heartRate]
+        settings.syncFrequency = .manualOnly
+        settings.hasRequestedHealthPermissions = false
+        try await store.saveSettings(settings)
+        let keychain = MemoryKeychain()
+        keychain.saveUploadToken("test-token", id: customTokenID)
+        let request = ResumableBackfillRequest(
+            start: Date(timeIntervalSince1970: 1_700_000_000),
+            end: Date(timeIntervalSince1970: 1_702_592_000),
+            mode: .rawSamples,
+            selectedTypes: [.stepCount],
+            destination: try XCTUnwrap(settings.uploadDestination),
+            includeWorkoutRoutes: false
+        )
+        try await store.saveResumableBackfillRequest(request)
+
+        let appState = makeAppState(databaseURL: url, keychain: keychain)
+        await appState.bootstrap()
+
+        XCTAssertFalse(appState.canResumeBackfill)
+        XCTAssertEqual(
+            appState.backfillResumeUnavailableReason,
+            "Restore the selected Health data types used by this historical sync to resume it."
+        )
+    }
+
+    func testFreshInstallNeverProvisionsOrUploadsBeforeChoosingStorage() async throws {
+        let url = databaseURL()
+        let appState = makeAppState(databaseURL: url)
+        await appState.bootstrap()
+        XCTAssertNil(appState.settings.storageMode)
+
+        await appState.connectAppleHealth()
+        XCTAssertEqual(appState.lastError, APIClientError.noStorageDestination.userMessage)
+        XCTAssertFalse(appState.settings.hasRequestedHealthPermissions)
+
+        await appState.syncLast24Hours()
+        await appState.backfill(start: Date().addingTimeInterval(-3 * 24 * 60 * 60), end: Date())
+        let synced = await appState.syncIncremental()
+        XCTAssertFalse(synced)
+
+        XCTAssertEqual(NetworkRecordingURLProtocol.requests, [])
+        XCTAssertNil(appState.settings.storageMode)
+        XCTAssertFalse(appState.hasChosenStorageDestination)
+        XCTAssertEqual(appState.lastError, APIClientError.noStorageDestination.userMessage)
+        let reopened = try SQLiteLocalStore(url: url)
+        let saved = try await reopened.loadSettings()
+        XCTAssertNil(saved.storageMode)
+        let pending = try await reopened.pendingBatches()
+        XCTAssertNil(saved.hostedWorkspaceID)
+        XCTAssertTrue(pending.isEmpty)
+    }
+
+    func testManualRetryUploadsCoolingDownBatchWithoutHealthKitAccess() async throws {
+        let url = databaseURL()
+        let store = try SQLiteLocalStore(url: url)
+        var settings = syncReadySettings(mode: .customBackend, backendURL: "https://mine.example")
+        settings.syncFrequency = .manualOnly
+        settings.hasRequestedHealthPermissions = false
+        try await store.saveSettings(settings)
+        let batch = pendingBatch(for: "https://mine.example")
+        try await store.enqueueBatch(batch)
+        try await store.markBatchFailed(id: batch.id, errorMessage: "Timed out", attemptedAt: Date())
+        let keychain = MemoryKeychain()
+        keychain.tokens[customTokenID] = "confirmed-token"
+        let appState = makeAppState(databaseURL: url, keychain: keychain)
+        await appState.bootstrap()
+        await appState.sceneDidBecomeActive()
+        XCTAssertTrue(NetworkRecordingURLProtocol.requests.isEmpty)
+
+        await appState.retryPendingQueue()
+
+        XCTAssertEqual(NetworkRecordingURLProtocol.requests, ["https://mine.example/api/apple-health/sync"])
+        XCTAssertEqual(appState.status.pendingUploadCount, 0)
+        XCTAssertEqual(appState.actionFeedback?.message, "Pending uploads completed.")
+        XCTAssertFalse(appState.settings.hasRequestedHealthPermissions)
+    }
+
+    func testFirstHistoryReadWaitsForConfirmationAfterStorageAndPermissions() async throws {
+        let url = databaseURL()
+        let store = try SQLiteLocalStore(url: url)
+        var settings = syncReadySettings(mode: .customBackend, backendURL: "https://mine.example")
+        settings.selectedTypes = [.stepCount]
+        try await store.saveSettings(settings)
+        let keychain = MemoryKeychain()
+        keychain.tokens[customTokenID] = "confirmed-token"
+        let appState = makeAppState(databaseURL: url, keychain: keychain)
+        await appState.bootstrap()
+        await appState.sceneDidBecomeActive()
+
+        XCTAssertTrue(appState.shouldOfferInitialImport)
+        let ranAutomatically = await appState.syncIncremental()
+        XCTAssertFalse(ranAutomatically)
+        XCTAssertTrue(NetworkRecordingURLProtocol.requests.isEmpty)
+    }
+
+    func testAutomaticSyncDoesNotStartWithoutDestinationEvenWithHealthAccess() async throws {
+        let url = databaseURL()
+        let seed = try SQLiteLocalStore(url: url)
+        try await seed.saveSettings(syncReadySettings(mode: nil))
+        try await seed.enqueueBatch(pendingBatch(for: AppSettings.hostedBackendURL))
+        let keychain = MemoryKeychain()
+        keychain.hostedIngestToken = "old-hosted-token"
+
+        let appState = makeAppState(databaseURL: url, keychain: keychain)
+        await appState.bootstrap()
+        appState.sceneDidEnterBackground()
+        await appState.performBackgroundSync()
+        await appState.sceneDidBecomeActive()
+        XCTAssertTrue(appState.settings.hasRequestedHealthPermissions)
+        XCTAssertNil(appState.lastError)
+        XCTAssertNil(appState.status.lastAttemptedSyncAt)
+        XCTAssertEqual(NetworkRecordingURLProtocol.requests, [])
+    }
+
+    func testSelectingHostedDraftAndApplyingFrequencyNeverUploadsToHosted() async throws {
+        let url = databaseURL()
+        let store = try SQLiteLocalStore(url: url)
+        try await store.saveSettings(syncReadySettings(mode: .customBackend, backendURL: "https://mine.example"))
+        try await store.enqueueBatch(pendingBatch(for: "https://mine.example"))
+        try await store.enqueueBatch(pendingBatch(for: AppSettings.hostedBackendURL))
+        let keychain = MemoryKeychain()
+        keychain.tokens[customTokenID] = "custom-token"
+        keychain.hostedIngestToken = "old-hosted-token"
+        let appState = makeAppState(databaseURL: url, keychain: keychain)
+        await appState.bootstrap()
+
+        var modeDraft: StorageMode?
+        let menu = SettingsStorageModeMenu(appState: appState, draft: Binding(get: { modeDraft }, set: { modeDraft = $0 }))
+        menu.select(.hostedHealthSync)
+        _ = await appState.syncIncremental()
+        await appState.sceneDidBecomeActive()
+        await appState.setSyncFrequency(.dailyBestEffort)
+        await appState.applySyncFrequency()
+        await appState.performBackgroundSync()
+
+        XCTAssertEqual(modeDraft, .hostedHealthSync)
+        XCTAssertEqual(NetworkRecordingURLProtocol.requests, ["https://mine.example/api/apple-health/sync"])
+        XCTAssertEqual(appState.settings.storageMode, .customBackend)
+        let persisted = try await store.loadSettings()
+        XCTAssertEqual(persisted.storageMode, .customBackend)
+        XCTAssertEqual(persisted.syncFrequency, .dailyBestEffort)
+
+        let confirmed = await appState.useHostedStorage()
+        XCTAssertTrue(confirmed)
+        let hosted = try await store.loadSettings()
+        XCTAssertEqual(hosted.storageMode, .hostedHealthSync)
+        XCTAssertEqual(NetworkRecordingURLProtocol.requests, ["https://mine.example/api/apple-health/sync"])
+    }
+
+    func testOwnBackendNegativeAcknowledgementDoesNotSaveDestination() async throws {
+        let url = databaseURL()
+        let store = try SQLiteLocalStore(url: url)
+        try await store.saveSettings(syncReadySettings(mode: .customBackend, backendURL: "https://mine.example"))
+        try await store.enqueueBatch(pendingBatch(for: "https://mine.example"))
+        let keychain = MemoryKeychain()
+        keychain.tokens[customTokenID] = "original-token"
+        let appState = makeAppState(databaseURL: url, keychain: keychain)
+        await appState.bootstrap()
+
+        let savedWithoutToken = await appState.useOwnBackend(backendURL: "https://reject.example", tokenDraft: "")
+        XCTAssertFalse(savedWithoutToken)
+        XCTAssertEqual(NetworkRecordingURLProtocol.requests, [])
+        let saved = await appState.useOwnBackend(backendURL: "https://reject.example", tokenDraft: "test-token")
+        XCTAssertFalse(saved)
+        XCTAssertEqual(NetworkRecordingURLProtocol.requests, ["https://reject.example/api/apple-health/sync"])
+        XCTAssertEqual(appState.lastError, APIClientError.invalidResponse.userMessage)
+        XCTAssertEqual(appState.backendFeedback?.kind, .error)
+        await appState.applySyncFrequency()
+        let persisted = try await store.loadSettings()
+        XCTAssertEqual(persisted.backendURL, "https://mine.example")
+        XCTAssertEqual(persisted.customTokenID, customTokenID)
+        XCTAssertEqual(keychain.tokens[customTokenID], "original-token")
+        XCTAssertEqual(appState.status.pendingUploadCount, 1)
+    }
+
+    func testChangingOnlyTheBearerRetiresTheOldQueueAndRequiresTheCommittedKeychainItem() async throws {
+        let url = databaseURL()
+        let store = try SQLiteLocalStore(url: url)
+        let endpoint = "https://mine.example"
+        try await store.saveSettings(syncReadySettings(mode: .customBackend, backendURL: endpoint))
+        try await store.enqueueBatch(pendingBatch(for: endpoint))
+        let keychain = MemoryKeychain()
+        keychain.tokens[customTokenID] = "original-token"
+        let appState = makeAppState(databaseURL: url, keychain: keychain)
+        await appState.bootstrap()
+
+        let unchanged = await appState.useOwnBackend(backendURL: endpoint, tokenDraft: "")
+        XCTAssertTrue(unchanged)
+        XCTAssertEqual(appState.status.pendingUploadCount, 1)
+
+        let replaced = await appState.useOwnBackend(backendURL: endpoint, tokenDraft: "replacement-token")
+        XCTAssertTrue(replaced)
+        XCTAssertEqual(appState.status.pendingUploadCount, 0)
+        let saved = try await store.loadSettings()
+        let id = try XCTUnwrap(saved.customTokenID)
+        XCTAssertEqual(keychain.tokens[id], "replacement-token")
+        XCTAssertNil(keychain.tokens[customTokenID])
+
+        keychain.tokens[id] = nil
+        keychain.tokens[UUID()] = "uncommitted-token"
+        let relaunched = makeAppState(databaseURL: url, keychain: keychain)
+        NetworkRecordingURLProtocol.reset()
+        await relaunched.bootstrap()
+        let synced = await relaunched.syncIncremental()
+        XCTAssertFalse(synced)
+        XCTAssertEqual(relaunched.lastError, APIClientError.missingToken.userMessage)
+        XCTAssertTrue(NetworkRecordingURLProtocol.requests.isEmpty)
+    }
+
+    func testReturningToAnEndpointKeepsHistoryOnlyForTheOriginalAuthorization() async throws {
+        for returningToken in ["original-token", "different-token"] {
+            let url = databaseURL()
+            let store = try SQLiteLocalStore(url: url)
+            let endpoint = "https://mine.example"
+            var settings = syncReadySettings(mode: .customBackend, backendURL: endpoint)
+            settings.syncFrequency = .manualOnly
+            try await store.saveSettings(settings)
+            let keychain = MemoryKeychain()
+            keychain.tokens[customTokenID] = "original-token"
+            let appState = makeAppState(databaseURL: url, keychain: keychain)
+            await appState.bootstrap()
+
+            let now = Date(timeIntervalSince1970: 1_700_000_000)
+            let request = ResumableBackfillRequest(
+                start: now.addingTimeInterval(-3600), end: now, mode: .rawSamples,
+                selectedTypes: [.hrvSDNN], destination: endpoint, includeWorkoutRoutes: false
+            )
+            try await store.saveResumableBackfillRequest(request)
+            let metric = HealthMetric(id: "synthetic-staged-hrv", type: HealthDataType.hrvSDNN.rawValue, value: 60,
+                                      unit: "ms", startAt: now, endAt: now, sourceName: "Fixture",
+                                      sourceBundleID: nil, metadata: [:])
+            let payload = SyncPayload(deviceID: "device", exportID: UUID(), generatedAt: now, timezone: "UTC",
+                                      source: "ios-healthkit", schemaVersion: 1,
+                                      dateRange: SyncDateRange(start: request.start, end: now), metrics: [metric], workouts: [])
+            _ = try await store.stageHistoryImportPage(
+                payload, destination: endpoint, scopeKey: request.scopeKey,
+                checkpoints: [HistoryImportCheckpoint(unit: "0:hrv", anchor: "staged", isComplete: false)]
+            )
+            let switched = await appState.useOwnBackend(backendURL: "https://alternate.example", tokenDraft: "other-endpoint")
+            XCTAssertTrue(switched)
+            let relaunched = makeAppState(databaseURL: url, keychain: keychain)
+            await relaunched.bootstrap()
+            let returned = await relaunched.useOwnBackend(backendURL: endpoint, tokenDraft: returningToken)
+            XCTAssertTrue(returned)
+
+            let pending = try await store.pendingBatches()
+            let progress = try await store.historyImportCheckpoints(scopeKey: request.scopeKey)
+            if returningToken == "original-token" {
+                XCTAssertEqual(pending.flatMap { $0.payload.metrics.map(\.id) }, [metric.id])
+                XCTAssertEqual(relaunched.resumableBackfillRequest, request)
+                XCTAssertEqual(progress["0:hrv"]?.anchor, "staged")
+            } else {
+                XCTAssertTrue(pending.isEmpty)
+                XCTAssertNil(relaunched.resumableBackfillRequest)
+                XCTAssertTrue(progress.isEmpty)
+                NetworkRecordingURLProtocol.reset()
+                await relaunched.retryPendingQueue()
+                XCTAssertTrue(NetworkRecordingURLProtocol.requests.isEmpty)
+            }
+        }
+    }
+
+    func testSavingNoneRemovesPendingSamplesWithoutRequestingHealthAccess() async throws {
+        let url = databaseURL()
+        let store = try SQLiteLocalStore(url: url)
+        var settings = syncReadySettings(mode: .customBackend, backendURL: "https://mine.example")
+        settings.selectedTypes = [.heartRate]
+        settings.syncFrequency = .manualOnly
+        try await store.saveSettings(settings)
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        let sample = HealthMetric(id: "sample", type: HealthDataType.heartRate.rawValue, value: 75, unit: "count/min",
+            startAt: date, endAt: date, sourceName: "Fixture", sourceBundleID: nil, metadata: [:])
+        let payload = SyncPayload(deviceID: "device", exportID: UUID(), generatedAt: date, timezone: "UTC",
+            source: "ios-healthkit", schemaVersion: 1, dateRange: SyncDateRange(start: date, end: date),
+            metrics: [sample], workouts: [])
+        try await store.enqueueBatch(SyncBatch(payload: payload, destination: settings.backendURL))
+        let keychain = MemoryKeychain()
+        keychain.tokens[customTokenID] = "fixture-token"
+        let appState = makeAppState(databaseURL: url, keychain: keychain)
+        await appState.bootstrap()
+
+        appState.set(type: .heartRate, enabled: false)
+        await appState.connectAppleHealth()
+        let saved = try await store.loadSettings()
+        XCTAssertTrue(saved.selectedTypes.isEmpty)
+        XCTAssertEqual(appState.status.pendingUploadCount, 0)
+        XCTAssertTrue(NetworkRecordingURLProtocol.requests.isEmpty)
+    }
+
+    func testSwitchingDestinationPreservesPreviousQueueWithoutSendingItToTheNewDestination() async throws {
+        let url = databaseURL()
+        let seed = try SQLiteLocalStore(url: url)
+        var settings = AppSettings.default
+        settings.storageMode = .hostedHealthSync
+        try await seed.saveSettings(settings)
+        try await seed.enqueueBatch(pendingBatch(for: AppSettings.hostedBackendURL))
+
+        let appState = makeAppState(databaseURL: url)
+        await appState.bootstrap()
+        XCTAssertEqual(appState.status.pendingUploadCount, 1)
+
+        let saved = await appState.useOwnBackend(backendURL: "https://mine.example", tokenDraft: "custom-token")
+        XCTAssertTrue(saved)
+
+        XCTAssertEqual(appState.status.pendingUploadCount, 1)
+        XCTAssertFalse(appState.logs.contains { $0.message.hasPrefix("Discarded 1 queued uploads") })
+        XCTAssertEqual(NetworkRecordingURLProtocol.requests, ["https://mine.example/api/apple-health/sync"])
+    }
+
+    func testSaveAndTestStayResponsiveDuringAnActiveSync() async throws {
+        let url = databaseURL()
+        let store = try SQLiteLocalStore(url: url)
+        try await store.saveSettings(syncReadySettings(mode: .customBackend, backendURL: "https://stall.example"))
+        let originalBatchID = UUID()
+        let originalExportID = UUID()
+        let originalRecordID = "synthetic-stall-destination-record"
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        let originalRecord = HealthMetric(
+            id: originalRecordID,
+            type: HealthDataType.heartRate.rawValue,
+            value: 75,
+            unit: "count/min",
+            startAt: date,
+            endAt: date,
+            sourceName: "Fixture",
+            sourceBundleID: nil,
+            metadata: [:]
+        )
+        let originalPayload = SyncPayload(
+            deviceID: "device",
+            exportID: originalExportID,
+            generatedAt: date,
+            timezone: "UTC",
+            source: "ios-healthkit",
+            schemaVersion: 1,
+            dateRange: SyncDateRange(start: date, end: date),
+            metrics: [originalRecord],
+            workouts: []
+        )
+        try await store.enqueueBatch(SyncBatch(
+            id: originalBatchID,
+            payload: originalPayload,
+            destination: "https://stall.example"
+        ))
+        let keychain = MemoryKeychain()
+        keychain.tokens[customTokenID] = "original-token"
+        let appState = makeAppState(databaseURL: url, keychain: keychain)
+        await appState.bootstrap()
+        let sync = Task { await appState.syncIncremental() }
+        defer { sync.cancel() }
+        for _ in 0..<200 where NetworkRecordingURLProtocol.requests.isEmpty {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(NetworkRecordingURLProtocol.requests, ["https://stall.example/api/apple-health/sync"])
+        XCTAssertTrue(appState.canStopSync)
+
+        await appState.testConnection(backendURL: "https://mine.example", tokenDraft: "new-token")
+        XCTAssertEqual(appState.backendFeedback?.kind, .success)
+        XCTAssertTrue(appState.canStopSync)
+        let beforeSave = try await store.loadSettings()
+        XCTAssertEqual(beforeSave.backendURL, "https://stall.example")
+
+        let saved = await appState.useOwnBackend(backendURL: "https://mine.example", tokenDraft: "new-token")
+        XCTAssertTrue(saved)
+        XCTAssertFalse(appState.canStopSync)
+        let persisted = try await store.loadSettings()
+        XCTAssertEqual(persisted.backendURL, "https://mine.example")
+        XCTAssertEqual(persisted.customTokenID.flatMap { keychain.tokens[$0] }, "new-token")
+        let pendingBatches = try await store.pendingBatches()
+        XCTAssertEqual(appState.status.pendingUploadCount, 1)
+        XCTAssertEqual(pendingBatches.map(\.id), [originalBatchID])
+        XCTAssertEqual(pendingBatches.map(\.destination), ["https://stall.example"])
+        XCTAssertEqual(pendingBatches.map(\.payload.exportID), [originalExportID])
+        XCTAssertEqual(pendingBatches.flatMap { $0.payload.metrics.map(\.id) }, [originalRecordID])
+        XCTAssertTrue(appState.backendFeedback?.message.contains("running sync was stopped") == true)
+    }
+
+    func testRefreshingHostedAgentTokenDoesNotSwitchDestination() async throws {
+        let url = databaseURL()
+        let store = try SQLiteLocalStore(url: url)
+        try await store.saveSettings(syncReadySettings(mode: .customBackend, backendURL: "https://mine.example"))
+        let keychain = MemoryKeychain()
+        keychain.hostedIngestToken = "old-hosted-token"
+        let appState = makeAppState(databaseURL: url, keychain: keychain)
+        await appState.bootstrap()
+        await appState.refreshHostedAgentToken()
+
+        XCTAssertEqual(keychain.hostedAgentToken, "refreshed")
+        let saved = try await store.loadSettings()
+        XCTAssertEqual(saved.storageMode, .customBackend)
+        XCTAssertEqual(appState.settings.storageMode, .customBackend)
+    }
+
+    func testConfirmedHostedResetClearsPendingUploadsEvenForTheSameEndpoint() async throws {
+        let url = databaseURL()
+        let store = try SQLiteLocalStore(url: url)
+        try await store.saveSettings(syncReadySettings(mode: .hostedHealthSync))
+        try await store.enqueueBatch(pendingBatch(for: AppSettings.hostedBackendURL))
+        let keychain = MemoryKeychain()
+        keychain.hostedIngestToken = "old-hosted-token"
+        let appState = makeAppState(databaseURL: url, keychain: keychain)
+        await appState.bootstrap()
+        await appState.resetHostedStorage()
+        XCTAssertEqual(appState.settings.hostedWorkspaceID, "replacement")
+        XCTAssertEqual(appState.status.pendingUploadCount, 0)
+        XCTAssertTrue(appState.logs.contains { $0.message.contains("won't be re-sent") })
     }
 }

@@ -45,6 +45,8 @@ def test_official_read_routes_preserve_read_only_token_and_device_filter():
         assert client.get('/api/apple-health/metrics',headers=R,params={'device_id':'other'}).json()['items']==[]
         assert client.get('/api/agent/metrics',headers=R,params={'from':'2026-10-18T00:00:00'}).status_code==422
         assert client.post('/api/hosted/workspaces',json={}).status_code==404
+        assert client.post('/api/apple-health/routes', headers=U, json={}).status_code == 404
+        assert client.get('/api/apple-health/workouts/test/route', headers=R).status_code == 404
 
 def test_http_handlers_come_from_upstream_backend():
     app=create_app(Settings('https://example.invalid','db','u'*43,'r'*43),Gateway())

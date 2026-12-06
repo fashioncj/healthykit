@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import CheckConstraint, DateTime, Float, ForeignKey, ForeignKeyConstraint, Index, Integer, JSON, String
+from sqlalchemy import CheckConstraint, DateTime, Float, ForeignKey, ForeignKeyConstraint, Index, Integer, JSON, String, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -68,6 +68,13 @@ class AccessTokenRecord(Base):
     __table_args__ = (
         CheckConstraint("kind IN ('ingest', 'agent_read')", name="ck_access_tokens_kind"),
         Index("ix_access_tokens_token_hash", "token_hash", unique=True),
+        Index(
+            "uq_access_tokens_active_agent",
+            "workspace_id",
+            unique=True,
+            postgresql_where=text("kind = 'agent_read' AND revoked_at IS NULL"),
+            sqlite_where=text("kind = 'agent_read' AND revoked_at IS NULL"),
+        ),
     )
 
 
@@ -213,6 +220,107 @@ class HealthWorkoutRecord(Base):
         Index("ix_health_workouts_device_start", "device_id", "start_at"),
         Index("ix_health_workouts_workspace_activity_start", "workspace_id", "activity_type", "start_at"),
     )
+
+
+class HealthWorkoutRouteRecord(Base):
+    __tablename__ = "health_workout_routes"
+
+    workspace_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("workspaces.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    device_id: Mapped[str] = mapped_column(
+        String(128),
+        ForeignKey("devices.device_id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    route_id: Mapped[str] = mapped_column(String(256), primary_key=True)
+    workout_id: Mapped[str] = mapped_column(String(256), nullable=False)
+    start_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    end_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    source_name: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    points: Mapped[list[dict[str, object]]] = mapped_column(json_metadata_type, nullable=False)
+    export_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    export_started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (
+        CheckConstraint("end_at >= start_at", name="ck_health_workout_routes_time_order"),
+        Index("ix_health_workout_routes_workspace_workout", "workspace_id", "workout_id"),
+        Index("ix_health_workout_routes_device_workout", "device_id", "workout_id"),
+    )
+
+
+class HealthWorkoutRoutePartRecord(Base):
+    __tablename__ = "health_workout_route_parts"
+
+    workspace_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("workspaces.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    device_id: Mapped[str] = mapped_column(
+        String(128),
+        ForeignKey("devices.device_id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    route_id: Mapped[str] = mapped_column(String(256), primary_key=True)
+    export_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    part: Mapped[int] = mapped_column(Integer, primary_key=True)
+    parts: Mapped[int] = mapped_column(Integer, nullable=False)
+    workout_id: Mapped[str] = mapped_column(String(256), nullable=False)
+    start_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    end_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    source_name: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    points: Mapped[list[dict[str, object]]] = mapped_column(json_metadata_type, nullable=False)
+    point_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (
+        CheckConstraint("part >= 1 AND part <= parts", name="ck_health_workout_route_parts_part_range"),
+        CheckConstraint("parts >= 1", name="ck_health_workout_route_parts_parts_positive"),
+        CheckConstraint("end_at >= start_at", name="ck_health_workout_route_parts_time_order"),
+        Index("ix_health_workout_route_parts_received", "workspace_id", "device_id", "route_id", "export_id"),
+    )
+
+
+class HealthWorkoutRouteExportRecord(Base):
+    __tablename__ = "health_workout_route_exports"
+
+    workspace_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("workspaces.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    device_id: Mapped[str] = mapped_column(
+        String(128),
+        ForeignKey("devices.device_id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    route_id: Mapped[str] = mapped_column(String(256), primary_key=True)
+    export_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    part: Mapped[int] = mapped_column(Integer, primary_key=True)
+    parts: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+
+
+class HealthWorkoutRouteDeletionExportRecord(Base):
+    __tablename__ = "health_workout_route_deletion_exports"
+
+    workspace_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("workspaces.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    device_id: Mapped[str] = mapped_column(
+        String(128),
+        ForeignKey("devices.device_id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    export_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 # Added by Health Bridge: immutable HealthKit UUID deletion tombstones.

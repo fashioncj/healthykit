@@ -1,19 +1,34 @@
 import SwiftUI
 
+/// Owns the app state so launch work starts in `didFinishLaunching`, before any scene exists.
+/// HealthKit can relaunch the app in the background to deliver observer updates; Apple requires
+/// observer queries to be set up during launch, which a SwiftUI view `.task` does not guarantee.
+final class HealthSyncAppDelegate: NSObject, UIApplicationDelegate {
+    let appState = AppState()
+
+    func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        Task { await appState.bootstrap() }
+        return true
+    }
+}
+
 @main
 struct HealthSyncApp: App {
-    @StateObject private var appState = AppState()
+    @UIApplicationDelegateAdaptor(HealthSyncAppDelegate.self) private var appDelegate
 
     var body: some Scene {
         WindowGroup {
             ContentRootView()
-                .environmentObject(appState)
+                .environmentObject(appDelegate.appState)
                 .task {
-                    await appState.bootstrap()
+                    await appDelegate.appState.bootstrap()
                 }
         }
         .backgroundTask(.appRefresh(BackgroundSyncScheduler.taskIdentifier)) {
-            await appState.performBackgroundSync()
+            await appDelegate.appState.performBackgroundSync()
         }
     }
 }
@@ -22,6 +37,21 @@ struct ContentRootView: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.scenePhase) private var scenePhase
     @State private var selectedTab = InitialAppTab.resolve()
+
+    @ViewBuilder
+    private var syncProgress: some View {
+        switch appState.foregroundSync {
+        case .historical:
+            ForegroundSyncProgressView(title: "Syncing selected range…", progress: appState.backfillProgress)
+        case .initialImport:
+            ForegroundSyncProgressView(
+                title: appState.initialImportProgress == 0 ? "Reading Apple Health…" : "Syncing Apple Health…",
+                progress: appState.initialImportProgress
+            )
+        case nil:
+            EmptyView()
+        }
+    }
 
     var body: some View {
         Group {
@@ -43,7 +73,21 @@ struct ContentRootView: View {
                 }
             }
         }
-        .onChange(of: scenePhase) { _, newPhase in
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if appState.foregroundSync != nil {
+                VStack(spacing: 8) {
+                    syncProgress
+                    if appState.canStopSync {
+                        StopSyncButton()
+                    }
+                }
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 12)
+                    .background(.regularMaterial)
+            }
+        }
+        .onChange(of: scenePhase, initial: true) { _, newPhase in
+            appState.setScenePhase(newPhase)
             switch newPhase {
             case .active:
                 Task {
@@ -56,6 +100,38 @@ struct ContentRootView: View {
             @unknown default:
                 break
             }
+        }
+    }
+}
+
+private struct ForegroundSyncProgressView: View {
+    let title: String
+    let progress: Double
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ProgressView(value: progress) {
+                HStack {
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    if progress == 0 {
+                        ProgressView()
+                            .progressViewStyle(.circular)
+                            .controlSize(.small)
+                            .accessibilityHidden(true)
+                    } else {
+                        Text(progress, format: .percent.precision(.fractionLength(0)).rounded(rule: .down))
+                            .monospacedDigit()
+                            .accessibilityHidden(true)
+                    }
+                }
+            }
+            .tint(HealthSyncTheme.primaryBlue)
+
+            Text("Keep HealthSync open. Your screen is staying on.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
         }
     }
 }
@@ -85,9 +161,7 @@ struct HealthSyncTheme {
     static let primaryBlue = Color(red: 0/255, green: 122/255, blue: 255/255)
     static let primaryCyan = Color(red: 50/255, green: 198/255, blue: 255/255)
     static let successGreen = Color(red: 52/255, green: 199/255, blue: 89/255)
-    static let successEmerald = Color(red: 46/255, green: 204/255, blue: 113/255)
     static let warningOrange = Color(red: 255/255, green: 149/255, blue: 0/255)
-    static let warningAmber = Color(red: 241/255, green: 196/255, blue: 15/255)
     
     // Sleek Gradients
     static var heartGradient: LinearGradient {
@@ -96,14 +170,6 @@ struct HealthSyncTheme {
     
     static var stepsGradient: LinearGradient {
         LinearGradient(colors: [primaryBlue, primaryCyan], startPoint: .topLeading, endPoint: .bottomTrailing)
-    }
-    
-    static var successGradient: LinearGradient {
-        LinearGradient(colors: [successGreen, successEmerald], startPoint: .topLeading, endPoint: .bottomTrailing)
-    }
-    
-    static var warningGradient: LinearGradient {
-        LinearGradient(colors: [warningOrange, warningAmber], startPoint: .topLeading, endPoint: .bottomTrailing)
     }
 
     static var disabledGradient: LinearGradient {
@@ -136,27 +202,6 @@ struct HealthSyncTheme {
         }
     }
     
-    struct InteractiveCardModifier: ViewModifier {
-        let padding: CGFloat
-        @State private var isPressed = false
-        
-        func body(content: Content) -> some View {
-            content
-                .padding(padding)
-                .background(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(Color(uiColor: .secondarySystemGroupedBackground))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .stroke(Color(uiColor: .separator).opacity(0.35), lineWidth: 0.5)
-                )
-                .shadow(color: Color.black.opacity(0.03), radius: 8, x: 0, y: 3)
-                .scaleEffect(isPressed ? 0.98 : 1.0)
-                .animation(.spring(response: 0.3, dampingFraction: 0.7), value: isPressed)
-        }
-    }
-    
     struct PrimaryButtonStyle: ButtonStyle {
         let isBusy: Bool
         let gradient: LinearGradient
@@ -182,10 +227,6 @@ struct HealthSyncTheme {
 extension View {
     func healthCardStyle(padding: CGFloat = 16) -> some View {
         modifier(HealthSyncTheme.CardModifier(padding: padding))
-    }
-    
-    func interactiveHealthCardStyle(padding: CGFloat = 16) -> some View {
-        modifier(HealthSyncTheme.InteractiveCardModifier(padding: padding))
     }
 }
 
