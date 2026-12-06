@@ -34,6 +34,33 @@ protocol WorkoutRouteBatchPersisting {
     func clearWorkoutRouteAnchor(destination: String, appVersion: String) async throws
 }
 
+struct HistoryImportCheckpoint: Equatable {
+    let unit: String
+    let anchor: String?
+    let isComplete: Bool
+}
+
+struct ResumableBackfillRequest: Equatable {
+    let start: Date
+    let end: Date
+    let mode: BackfillDataMode
+    let selectedTypes: Set<HealthDataType>
+    let destination: String
+    let includeWorkoutRoutes: Bool
+    var calendar: Calendar = .current
+
+    var scopeKey: String {
+        HistoryImportScope.key(
+            destination: destination,
+            types: selectedTypes,
+            start: start,
+            end: end,
+            mode: "backfill:\(mode.rawValue):\(calendar.identifier):\(calendar.timeZone.identifier)",
+            includeWorkoutRoutes: includeWorkoutRoutes
+        )
+    }
+}
+
 actor SQLiteLocalStore: BatchPersisting, WorkoutRouteBatchPersisting {
     private var db: OpaquePointer?
 
@@ -75,26 +102,30 @@ actor SQLiteLocalStore: BatchPersisting, WorkoutRouteBatchPersisting {
         try upsertSetting(key: "app_settings", value: value)
     }
 
-    /// The new credentials become active in the same commit that retires the old queue.
-    func saveDestination(_ settings: AppSettings, replacingAuthorization: Bool) throws -> Int {
-        try saveDestinationWithDiscardCounts(settings, replacingAuthorization: replacingAuthorization).batches
-    }
-
     func saveDestinationWithDiscardCounts(
         _ settings: AppSettings,
-        replacingAuthorization: Bool
+        authorization: String,
+        previousAuthorization: String?
     ) throws -> (batches: Int, workoutRouteParts: Int) {
-        try settingsTransaction {
-            let discardedBatches = replacingAuthorization ? try clearPendingBatches().batches : 0
-            let discardedRouteParts: Int
-            if replacingAuthorization {
-                discardedRouteParts = try clearWorkoutRouteBatchesSync(destination: nil)
-                try Self.execute("DELETE FROM workout_route_anchors", db: db)
-            } else {
-                discardedRouteParts = 0
+        let previousDestination = try loadSettings().uploadDestination
+        return try settingsTransaction {
+            if let previousDestination, let previousAuthorization,
+               try selectSetting("upload_authorization:\(previousDestination)") == nil {
+                try upsertSetting(key: "upload_authorization:\(previousDestination)", value: previousAuthorization)
+            }
+            var discarded = (batches: 0, workoutRouteParts: 0)
+            if let destination = settings.uploadDestination {
+                let key = "upload_authorization:\(destination)"
+                if try selectSetting(key) != authorization {
+                    discarded.batches = try clearPendingBatches(destination: destination).batches
+                    discarded.workoutRouteParts = try clearWorkoutRouteBatchesSync(destination: destination)
+                    try deleteWorkoutRouteAnchors(destination: destination)
+                    try deleteHistoryImportState(destination: destination)
+                }
+                try upsertSetting(key: key, value: authorization)
             }
             try saveSettings(settings)
-            return (discardedBatches, discardedRouteParts)
+            return discarded
         }
     }
 
@@ -158,6 +189,21 @@ actor SQLiteLocalStore: BatchPersisting, WorkoutRouteBatchPersisting {
         try selectAnchor(type.rawValue)
     }
 
+    func loadAnchorDestination(for type: HealthDataType) async throws -> String? {
+        try selectAnchorDestination(type.rawValue)
+    }
+
+    func associateUnownedAnchors(destination: String) async throws {
+        guard !destination.isEmpty else { return }
+        let statement = try prepare("""
+        INSERT OR IGNORE INTO anchor_destinations (type, destination)
+        SELECT type, ? FROM anchors
+        """)
+        defer { sqlite3_finalize(statement) }
+        try bindText(destination, to: statement, at: 1)
+        try stepDone(statement)
+    }
+
     func requiresInitialImport() throws -> Bool {
         if let completed = try selectSetting("initial_import_completed") {
             return completed != "1"
@@ -175,12 +221,197 @@ actor SQLiteLocalStore: BatchPersisting, WorkoutRouteBatchPersisting {
     }
 
     func saveAnchor(_ anchor: String, for type: HealthDataType) async throws {
-        try upsertAnchor(key: type.rawValue, value: anchor)
+        try settingsTransaction {
+            try upsertAnchor(key: type.rawValue, value: anchor)
+            let statement = try prepare("DELETE FROM anchor_destinations WHERE type = ?")
+            defer { sqlite3_finalize(statement) }
+            try bindText(type.rawValue, to: statement, at: 1)
+            try stepDone(statement)
+        }
+    }
+
+    func saveAnchor(_ anchor: String, for type: HealthDataType, destination: String) async throws {
+        try settingsTransaction {
+            try upsertAnchor(key: type.rawValue, value: anchor)
+            let statement = try prepare("""
+            INSERT INTO anchor_destinations (type, destination) VALUES (?, ?)
+            ON CONFLICT(type) DO UPDATE SET destination = excluded.destination
+            """)
+            defer { sqlite3_finalize(statement) }
+            try bindText(type.rawValue, to: statement, at: 1)
+            try bindText(destination, to: statement, at: 2)
+            try stepDone(statement)
+        }
+    }
+
+    func historyImportCheckpoints(scopeKey: String) async throws -> [String: HistoryImportCheckpoint] {
+        let statement = try prepare("SELECT unit_key, anchor, is_complete FROM history_import_progress WHERE scope_key = ?")
+        defer { sqlite3_finalize(statement) }
+        try bindText(scopeKey, to: statement, at: 1)
+        var checkpoints: [String: HistoryImportCheckpoint] = [:]
+        var step = sqlite3_step(statement)
+        while step == SQLITE_ROW {
+            let unit = columnText(statement, 0)
+            checkpoints[unit] = HistoryImportCheckpoint(
+                unit: unit,
+                anchor: sqlite3_column_type(statement, 1) == SQLITE_NULL ? nil : columnText(statement, 1),
+                isComplete: sqlite3_column_int(statement, 2) != 0
+            )
+            step = sqlite3_step(statement)
+        }
+        guard step == SQLITE_DONE else { throw SQLiteStoreError.statementFailed(Self.message(from: db)) }
+        return checkpoints
+    }
+
+    func saveResumableBackfillRequest(_ request: ResumableBackfillRequest) async throws {
+        let typeNames = request.selectedTypes.map(\.rawValue).sorted()
+        let typeData = try JSONEncoder().encode(typeNames)
+        let calendarData = try JSONEncoder().encode(request.calendar)
+        guard let encodedTypes = String(data: typeData, encoding: .utf8),
+              let encodedCalendar = String(data: calendarData, encoding: .utf8) else {
+            throw SQLiteStoreError.encodingFailed
+        }
+        try settingsTransaction {
+            let previous = try prepare("DELETE FROM history_import_requests WHERE scope_key != ?")
+            defer { sqlite3_finalize(previous) }
+            try bindText(request.scopeKey, to: previous, at: 1)
+            try stepDone(previous)
+
+            let statement = try prepare("""
+            INSERT INTO history_import_requests (scope_key, destination, start_date, end_date, mode, selected_types, include_routes, calendar_json, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(scope_key) DO UPDATE SET
+                destination = excluded.destination,
+                start_date = excluded.start_date,
+                end_date = excluded.end_date,
+                mode = excluded.mode,
+                selected_types = excluded.selected_types,
+                include_routes = excluded.include_routes,
+                calendar_json = excluded.calendar_json,
+                updated_at = excluded.updated_at
+            """)
+            defer { sqlite3_finalize(statement) }
+            try bindText(request.scopeKey, to: statement, at: 1)
+            try bindText(request.destination, to: statement, at: 2)
+            sqlite3_bind_double(statement, 3, request.start.timeIntervalSince1970)
+            sqlite3_bind_double(statement, 4, request.end.timeIntervalSince1970)
+            try bindText(request.mode.rawValue, to: statement, at: 5)
+            try bindText(encodedTypes, to: statement, at: 6)
+            sqlite3_bind_int(statement, 7, request.includeWorkoutRoutes ? 1 : 0)
+            try bindText(encodedCalendar, to: statement, at: 8)
+            sqlite3_bind_double(statement, 9, Date().timeIntervalSince1970)
+            try stepDone(statement)
+        }
+    }
+
+    func resumableBackfillRequest() async throws -> ResumableBackfillRequest? {
+        let statement = try prepare("""
+        SELECT scope_key, destination, start_date, end_date, mode, selected_types, include_routes, calendar_json
+        FROM history_import_requests ORDER BY updated_at DESC LIMIT 1
+        """)
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
+        let typeData = Data(columnText(statement, 5).utf8)
+        let typeNames = try JSONDecoder().decode([String].self, from: typeData)
+        let types = Set(typeNames.compactMap(HealthDataType.init(rawValue:)))
+        guard types.count == typeNames.count,
+              let mode = BackfillDataMode(rawValue: columnText(statement, 4)) else {
+            throw SQLiteStoreError.encodingFailed
+        }
+        let request = ResumableBackfillRequest(
+            start: Date(timeIntervalSince1970: sqlite3_column_double(statement, 2)),
+            end: Date(timeIntervalSince1970: sqlite3_column_double(statement, 3)),
+            mode: mode,
+            selectedTypes: types,
+            destination: columnText(statement, 1),
+            includeWorkoutRoutes: sqlite3_column_int(statement, 6) != 0,
+            calendar: try JSONDecoder().decode(Calendar.self, from: Data(columnText(statement, 7).utf8))
+        )
+        guard request.end > request.start, request.scopeKey == columnText(statement, 0) else {
+            throw SQLiteStoreError.encodingFailed
+        }
+        return request
+    }
+
+    func stageHistoryImportPage(
+        _ payload: SyncPayload, destination: String, scopeKey: String, checkpoints: [HistoryImportCheckpoint],
+        routePayloads: [WorkoutRouteUploadPayload] = [], routeAppVersion: String? = nil
+    ) async throws -> [SyncBatch] {
+        let batches = payload.isEmpty
+            ? []
+            : payload.chunked(maxRecords: 100).map { SyncBatch(payload: $0, destination: destination) }
+        try Self.execute("BEGIN IMMEDIATE", db: db)
+        do {
+            try replaceSupersededRecordsInCurrentTransaction(with: payload, destination: destination, batches: batches)
+            if let routeAppVersion {
+                try enqueueWorkoutRouteUploadsInCurrentTransaction(routePayloads, destination: destination, appVersion: routeAppVersion)
+            }
+            for checkpoint in checkpoints {
+                try saveHistoryImportCheckpoint(checkpoint, scopeKey: scopeKey, destination: destination)
+            }
+            try Self.execute("COMMIT", db: db)
+        } catch {
+            try? Self.execute("ROLLBACK", db: db)
+            throw error
+        }
+        return batches
+    }
+
+    func clearHistoryImportProgress(scopeKey: String) async throws {
+        try settingsTransaction {
+            let progress = try prepare("DELETE FROM history_import_progress WHERE scope_key = ?")
+            defer { sqlite3_finalize(progress) }
+            try bindText(scopeKey, to: progress, at: 1)
+            try stepDone(progress)
+
+            let request = try prepare("DELETE FROM history_import_requests WHERE scope_key = ?")
+            defer { sqlite3_finalize(request) }
+            try bindText(scopeKey, to: request, at: 1)
+            try stepDone(request)
+        }
+    }
+
+    private func deleteHistoryImportState(destination: String) throws {
+        for table in ["history_import_requests", "history_import_progress"] {
+            let statement = try prepare("DELETE FROM \(table) WHERE destination = ?")
+            defer { sqlite3_finalize(statement) }
+            try bindText(destination, to: statement, at: 1)
+            try stepDone(statement)
+        }
+    }
+
+    private func saveHistoryImportCheckpoint(_ checkpoint: HistoryImportCheckpoint, scopeKey: String, destination: String) throws {
+        let statement = try prepare("""
+        INSERT INTO history_import_progress (scope_key, unit_key, anchor, is_complete, updated_at, destination)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(scope_key, unit_key) DO UPDATE SET
+            anchor = excluded.anchor,
+            is_complete = excluded.is_complete,
+            updated_at = excluded.updated_at
+        """)
+        defer { sqlite3_finalize(statement) }
+        try bindText(scopeKey, to: statement, at: 1)
+        try bindText(checkpoint.unit, to: statement, at: 2)
+        if let anchor = checkpoint.anchor {
+            try bindText(anchor, to: statement, at: 3)
+        } else {
+            sqlite3_bind_null(statement, 3)
+        }
+        sqlite3_bind_int(statement, 4, checkpoint.isComplete ? 1 : 0)
+        sqlite3_bind_double(statement, 5, Date().timeIntervalSince1970)
+        try bindText(destination, to: statement, at: 6)
+        try stepDone(statement)
     }
 
     func enqueueWorkoutRouteUploads(
         _ payloads: [WorkoutRouteUploadPayload], destination: String, appVersion: String
     ) async throws {
+        try enqueueWorkoutRouteUploadsInCurrentTransaction(payloads, destination: destination, appVersion: appVersion)
+    }
+
+    private func enqueueWorkoutRouteUploadsInCurrentTransaction(
+        _ payloads: [WorkoutRouteUploadPayload], destination: String, appVersion: String
+    ) throws {
         guard !destination.isEmpty,
               try loadSettings().shouldSyncWorkoutRoutes(destination: destination, appVersion: appVersion) else { return }
         for payload in payloads {
@@ -297,28 +528,34 @@ actor SQLiteLocalStore: BatchPersisting, WorkoutRouteBatchPersisting {
     }
 
     private func replaceSupersededRecords(with payload: SyncPayload, destination: String, batches: [SyncBatch]) throws {
-        let metricIDs = Set(payload.metrics.map(\.id))
-            .union(payload.deletions.filter { $0.kind == .metric }.map(\.id))
-        let workoutIDs = Set(payload.workouts.map(\.id))
-            .union(payload.deletions.filter { $0.kind == .workout }.map(\.id))
         try Self.execute("BEGIN IMMEDIATE", db: db)
         do {
-            for pending in try readPendingBatches()
-            where pending.payload.deviceID == payload.deviceID && pending.destination == destination {
-                let remaining = pending.payload.excludingRecords(metricIDs: metricIDs, workoutIDs: workoutIDs)
-                guard remaining != pending.payload else { continue }
-                try deleteBatch(id: pending.id)
-                if !remaining.isEmpty {
-                    try insertBatch(SyncBatch(payload: remaining, destination: pending.destination, createdAt: pending.createdAt))
-                }
-            }
-            for batch in batches {
-                try insertBatch(batch)
-            }
+            try replaceSupersededRecordsInCurrentTransaction(with: payload, destination: destination, batches: batches)
             try Self.execute("COMMIT", db: db)
         } catch {
             try? Self.execute("ROLLBACK", db: db)
             throw error
+        }
+    }
+
+    private func replaceSupersededRecordsInCurrentTransaction(
+        with payload: SyncPayload, destination: String, batches: [SyncBatch]
+    ) throws {
+        let metricIDs = Set(payload.metrics.map(\.id))
+            .union(payload.deletions.filter { $0.kind == .metric }.map(\.id))
+        let workoutIDs = Set(payload.workouts.map(\.id))
+            .union(payload.deletions.filter { $0.kind == .workout }.map(\.id))
+        for pending in try readPendingBatches()
+        where pending.payload.deviceID == payload.deviceID && pending.destination == destination {
+            let remaining = pending.payload.excludingRecords(metricIDs: metricIDs, workoutIDs: workoutIDs)
+            guard remaining != pending.payload else { continue }
+            try deleteBatch(id: pending.id)
+            if !remaining.isEmpty {
+                try insertBatch(SyncBatch(payload: remaining, destination: pending.destination, createdAt: pending.createdAt))
+            }
+        }
+        for batch in batches {
+            try insertBatch(batch)
         }
     }
 
@@ -486,6 +723,13 @@ actor SQLiteLocalStore: BatchPersisting, WorkoutRouteBatchPersisting {
         try stepDone(statement)
     }
 
+    private func deleteWorkoutRouteAnchors(destination: String) throws {
+        let statement = try prepare("DELETE FROM workout_route_anchors WHERE destination = ?")
+        defer { sqlite3_finalize(statement) }
+        try bindText(destination, to: statement, at: 1)
+        try stepDone(statement)
+    }
+
     func markBatchUploaded(id: UUID, result: UploadResult) async throws {
         let sql = "UPDATE batches SET uploaded_at = ?, last_error = NULL WHERE id = ?"
         let statement = try prepare(sql)
@@ -560,11 +804,29 @@ actor SQLiteLocalStore: BatchPersisting, WorkoutRouteBatchPersisting {
         )
     }
 
-    /// Discards every batch that has not been uploaded. Uploaded history and anchors are kept.
+    /// Discards pending uploads and resets history cursors that may depend on them.
     @discardableResult
-    func clearPendingBatches() throws -> (batches: Int, records: Int) {
-        let cleared = try pendingQueueCounts()
-        try Self.execute("DELETE FROM batches WHERE uploaded_at IS NULL", db: db)
+    func clearPendingBatches() throws -> (batches: Int, records: Int, workoutRouteParts: Int) {
+        try settingsTransaction {
+            let cleared = try pendingQueueCounts()
+            try Self.execute("""
+            DELETE FROM history_import_progress WHERE destination IN (
+                SELECT destination FROM batches WHERE uploaded_at IS NULL
+                UNION SELECT destination FROM workout_route_batches
+            )
+            """, db: db)
+            try Self.execute("DELETE FROM batches WHERE uploaded_at IS NULL", db: db)
+            let routes = try clearWorkoutRouteBatchesSync(destination: nil)
+            return (cleared.batches, cleared.records, routes)
+        }
+    }
+
+    private func clearPendingBatches(destination: String) throws -> (batches: Int, records: Int) {
+        let cleared = try pendingQueueCounts(destination: destination)
+        let statement = try prepare("DELETE FROM batches WHERE uploaded_at IS NULL AND destination = ?")
+        defer { sqlite3_finalize(statement) }
+        try bindText(destination, to: statement, at: 1)
+        try stepDone(statement)
         return cleared
     }
 
@@ -587,6 +849,7 @@ actor SQLiteLocalStore: BatchPersisting, WorkoutRouteBatchPersisting {
         try execute("PRAGMA journal_mode = WAL", db: db)
         try execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)", db: db)
         try execute("CREATE TABLE IF NOT EXISTS anchors (type TEXT PRIMARY KEY, value TEXT NOT NULL)", db: db)
+        try execute("CREATE TABLE IF NOT EXISTS anchor_destinations (type TEXT PRIMARY KEY, destination TEXT NOT NULL)", db: db)
         try execute("""
         CREATE TABLE IF NOT EXISTS workout_route_anchors (
             destination TEXT NOT NULL,
@@ -615,6 +878,30 @@ actor SQLiteLocalStore: BatchPersisting, WorkoutRouteBatchPersisting {
             created_at REAL NOT NULL,
             attempt_count INTEGER NOT NULL,
             last_error TEXT
+        )
+        """, db: db)
+        try execute("""
+        CREATE TABLE IF NOT EXISTS history_import_progress (
+            scope_key TEXT NOT NULL,
+            destination TEXT NOT NULL,
+            unit_key TEXT NOT NULL,
+            anchor TEXT,
+            is_complete INTEGER NOT NULL,
+            updated_at REAL NOT NULL,
+            PRIMARY KEY (scope_key, unit_key)
+        )
+        """, db: db)
+        try execute("""
+        CREATE TABLE IF NOT EXISTS history_import_requests (
+            scope_key TEXT PRIMARY KEY,
+            destination TEXT NOT NULL,
+            start_date REAL NOT NULL,
+            end_date REAL NOT NULL,
+            mode TEXT NOT NULL,
+            selected_types TEXT NOT NULL,
+            include_routes INTEGER NOT NULL,
+            calendar_json TEXT NOT NULL,
+            updated_at REAL NOT NULL
         )
         """, db: db)
         try migrateQueue(db: db)
@@ -704,21 +991,31 @@ actor SQLiteLocalStore: BatchPersisting, WorkoutRouteBatchPersisting {
         return columnText(statement, 0)
     }
 
+    private func selectAnchorDestination(_ key: String) throws -> String? {
+        let statement = try prepare("SELECT destination FROM anchor_destinations WHERE type = ?")
+        defer { sqlite3_finalize(statement) }
+        try bindText(key, to: statement, at: 1)
+        guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
+        return columnText(statement, 0)
+    }
+
     private func dateSetting(_ key: String) throws -> Date? {
         guard let value = try selectSetting(key), let interval = TimeInterval(value) else { return nil }
         return Date(timeIntervalSince1970: interval)
     }
 
-    private func pendingQueueCounts() throws -> (batches: Int, records: Int) {
+    private func pendingQueueCounts(destination: String? = nil) throws -> (batches: Int, records: Int) {
+        let destinationClause = destination == nil ? "" : " AND destination = ?"
         let statement = try prepare("""
         SELECT COUNT(*), COALESCE(SUM(
             COALESCE(json_array_length(payload_json, '$.metrics'), 0)
             + COALESCE(json_array_length(payload_json, '$.workouts'), 0)
             + COALESCE(json_array_length(payload_json, '$.deletions'), 0)
         ), 0)
-        FROM batches WHERE uploaded_at IS NULL
+        FROM batches WHERE uploaded_at IS NULL\(destinationClause)
         """)
         defer { sqlite3_finalize(statement) }
+        if let destination { try bindText(destination, to: statement, at: 1) }
         guard sqlite3_step(statement) == SQLITE_ROW else {
             throw SQLiteStoreError.statementFailed(Self.message(from: db))
         }

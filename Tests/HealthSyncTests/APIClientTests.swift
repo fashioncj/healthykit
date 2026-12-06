@@ -801,6 +801,17 @@ final class HealthKitReadErrorPolicyTests: XCTestCase {
 }
 
 final class HealthKitManagerErrorTests: XCTestCase {
+    func testInvalidSavedAnchorFailsClosedBeforeUnboundedRead() async {
+        let manager = HealthKitManager()
+
+        do {
+            _ = try await manager.fetchIncremental(types: [.stepCount], anchors: [.stepCount: "!"])
+            XCTFail("An invalid saved cursor must not start an unbounded HealthKit read")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, HealthKitManagerError.missingAnchor.errorDescription)
+        }
+    }
+
     func testAuthorizationNotDeterminedMessageUsesNeutralPermissionAction() {
         XCTAssertEqual(
             HealthKitManagerError.authorizationNotDetermined.errorDescription,
@@ -1229,6 +1240,78 @@ final class UploadTransportRecoveryTests: XCTestCase {
 
 
 final class RawHistoryBackfillTests: XCTestCase {
+    func testAChunkBoundaryDoesNotDropASummaryWorkoutOrStepSample() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let start = calendar.date(from: DateComponents(year: 2026, month: 2, day: 1, hour: 12))!
+        let end = calendar.date(byAdding: .day, value: 30, to: start)!
+        let chunks = BackfillSync.chunks(start: start, end: end, calendar: calendar)
+        XCTAssertEqual(chunks.count, 2)
+        let boundary = try XCTUnwrap(chunks.first?.end)
+        let crossingStart = boundary.addingTimeInterval(-30)
+        let crossingEnd = boundary.addingTimeInterval(30)
+        let workout = HKWorkout(activityType: .walking, start: crossingStart, end: crossingEnd)
+        let stepType = try XCTUnwrap(HKQuantityType.quantityType(forIdentifier: .stepCount))
+        let steps = HKQuantitySample(type: stepType, quantity: HKQuantity(unit: .count(), doubleValue: 100),
+                                     start: crossingStart, end: crossingEnd)
+        let requestedRange = SyncDateRange(start: start, end: end)
+        let workoutPredicates = chunks.map {
+            HealthKitManager.backfillSamplePredicate(type: .workouts, mode: .dailySummary, chunk: $0, requestedRange: requestedRange)
+        }
+        let stepPredicates = chunks.map { HealthKitManager.backfillAggregatePredicate(chunk: $0, requestedRange: requestedRange) }
+        XCTAssertEqual(workoutPredicates.map { $0.evaluate(with: workout) }, [true, false])
+        XCTAssertEqual(stepPredicates.map { $0.evaluate(with: steps) }, [true, true])
+        let outsideSteps = HKQuantitySample(type: stepType, quantity: HKQuantity(unit: .count(), doubleValue: 100),
+                                            start: end.addingTimeInterval(-30), end: end.addingTimeInterval(30))
+        XCTAssertFalse(try XCTUnwrap(stepPredicates.last).evaluate(with: outsideSteps))
+    }
+
+    @MainActor
+    func testResumableOriginalSamplesStillSummarizeSteps() async throws {
+        guard HKHealthStore.isHealthDataAvailable() else { throw XCTSkip("HealthKit unavailable") }
+        let at = Date(timeIntervalSince1970: 1_700_000_000)
+        let hrv = HKQuantityType.quantityType(forIdentifier: .heartRateVariabilitySDNN)!
+        var anchoredReads: [HKSampleType] = []
+        var aggregateReads: [HealthDataType] = []
+        var completed: Set<HealthDataType> = []
+        let manager = HealthKitManager(backfillPageReader: { type, _, _, _ in
+            anchoredReads.append(type)
+            return .init(samples: [], deletedCount: 0, anchor: HKQueryAnchor(fromValue: 1))
+        }, backfillAggregateReader: { type, _, _, strategy, _ in
+            XCTAssertEqual(strategy, .dailySum)
+            aggregateReads.append(type)
+            return []
+        })
+
+        try await manager.forEachBackfillPage(types: [.stepCount, .hrvSDNN], start: at,
+                                             end: at.addingTimeInterval(60), mode: .rawSamples, startingAnchors: [:]) { page in
+            completed.formUnion(page.completedTypes)
+        }
+        XCTAssertEqual(anchoredReads, [hrv])
+        XCTAssertEqual(aggregateReads, [.stepCount])
+        XCTAssertEqual(completed, [.hrvSDNN, .stepCount])
+    }
+
+    @MainActor
+    func testResumableDailySummariesContinueAfterUndeterminedAuthorization() async throws {
+        guard HKHealthStore.isHealthDataAvailable() else { throw XCTSkip("HealthKit unavailable") }
+        let at = Date(timeIntervalSince1970: 1_700_000_000)
+        var completed: Set<HealthDataType> = []
+        var attempts: [HealthDataType] = []
+        let manager = HealthKitManager(backfillAggregateReader: { type, _, _, _, _ in
+            attempts.append(type)
+            if type == .heartRate { throw HealthKitManagerError.authorizationNotDetermined }
+            return []
+        })
+
+        try await manager.forEachBackfillPage(types: [.heartRate, .stepCount], start: at,
+                                             end: at.addingTimeInterval(60), mode: .dailySummary, startingAnchors: [:]) { page in
+            completed.formUnion(page.completedTypes)
+        }
+        XCTAssertEqual(attempts, [.heartRate, .stepCount])
+        XCTAssertEqual(completed, [.heartRate, .stepCount])
+    }
+
     @MainActor
     func testBackfillProgressCountsOnlyTypesThatFinish() async throws {
         let at = Date(timeIntervalSince1970: 1_700_000_000)

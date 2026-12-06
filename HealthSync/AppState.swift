@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import BackgroundTasks
 import SwiftUI
 import UIKit
@@ -113,17 +114,36 @@ enum BackfillSyncError: LocalizedError, Equatable {
     }
 }
 
+enum BackfillResumeError: LocalizedError {
+    case destinationChanged
+    case selectedTypesChanged
+    case workoutRouteSelectionChanged
+
+    var errorDescription: String? {
+        switch self {
+        case .destinationChanged:
+            "Restore the storage destination used by this historical sync before resuming."
+        case .selectedTypesChanged:
+            "Restore the selected Health data types used by this historical sync before resuming."
+        case .workoutRouteSelectionChanged:
+            "The workout route selection changed. Start a new historical sync with the current settings."
+        }
+    }
+}
+
 enum BackfillSync {
-    private static let chunkLength: TimeInterval = 30 * 24 * 60 * 60
     private static let maxRecordsPerUpload = 100
 
-    static func chunks(start: Date, end: Date) -> [SyncDateRange] {
+    static func chunks(start: Date, end: Date, calendar: Calendar = .current) -> [SyncDateRange] {
         guard end > start else { return [] }
 
         var ranges: [SyncDateRange] = []
         var cursor = start
         while cursor < end {
-            let next = min(cursor.addingTimeInterval(chunkLength), end)
+            // Each interior boundary is a local midnight so a daily ID belongs to only one chunk.
+            let day = calendar.startOfDay(for: cursor)
+            guard let boundary = calendar.date(byAdding: .day, value: 30, to: day), boundary > cursor else { return [] }
+            let next = min(boundary, end)
             ranges.append(SyncDateRange(start: cursor, end: next))
             cursor = next
         }
@@ -168,6 +188,7 @@ final class AppState: ObservableObject {
     @Published private(set) var foregroundSync: ForegroundSyncKind?
     @Published private(set) var initialImportProgress = 0.0
     @Published private(set) var needsInitialImport = true
+    @Published private(set) var resumableBackfillRequest: ResumableBackfillRequest?
     @Published var lastError: String?
     @Published var actionFeedback: HealthActionFeedback?
     @Published private(set) var backendFeedback: HealthActionFeedback?
@@ -209,6 +230,21 @@ final class AppState: ObservableObject {
 
     var shouldOfferInitialImport: Bool {
         needsInitialImport && settings.hasRequestedHealthPermissions && !approvedTypes.isEmpty && hasChosenStorageDestination
+    }
+
+    var backfillResumeUnavailableReason: String? {
+        guard let request = resumableBackfillRequest else { return nil }
+        guard hasChosenStorageDestination, request.destination == settings.uploadDestination else {
+            return "Choose the storage destination used by this historical sync to resume it."
+        }
+        guard request.selectedTypes == approvedTypes else {
+            return "Restore the selected Health data types used by this historical sync to resume it."
+        }
+        return nil
+    }
+
+    var canResumeBackfill: Bool {
+        resumableBackfillRequest != nil && backfillResumeUnavailableReason == nil
     }
 
     func setScenePhase(_ phase: ScenePhase) {
@@ -256,6 +292,10 @@ final class AppState: ObservableObject {
             )
             settings = try await localStore.loadSettings()
             approvedTypes = settings.selectedTypes
+            if let destination = settings.uploadDestination {
+                try await localStore.associateUnownedAnchors(destination: destination)
+            }
+            resumableBackfillRequest = try await localStore.resumableBackfillRequest()
             needsInitialImport = try await localStore.requiresInitialImport()
             hasStoredToken = try DevelopmentKeychainBypass.hasStoredToken {
                 try hasTokenForCurrentStorageMode()
@@ -422,12 +462,21 @@ final class AppState: ObservableObject {
         let savedSettings = try await store.loadSettings()
         candidate.includeWorkoutRoutes = savedSettings.includeWorkoutRoutes
         candidate.workoutRouteUnsupportedDestinations = savedSettings.workoutRouteUnsupportedDestinations
+        guard let candidateMode = candidate.storageMode, let destination = candidate.uploadDestination,
+              let candidateToken = try uploadToken ?? readUploadToken(for: candidateMode) else {
+            throw APIClientError.missingToken
+        }
+        let key = try uploadAuthorizationKey()
+        let authorization = Self.uploadAuthorization(for: candidateMode, destination: destination, token: candidateToken, key: key)
+        let previousAuthorization: String? = try settings.storageMode.flatMap { mode in
+            guard let destination = settings.uploadDestination, let token = try readUploadToken(for: mode) else { return nil }
+            return Self.uploadAuthorization(for: mode, destination: destination, token: token, key: key)
+        }
         let replacingAuthorization = uploadToken != nil || settings.storageMode != candidate.storageMode
             || settings.uploadDestination != candidate.uploadDestination
         let stoppedSync = replacingAuthorization && canStopSync
         if stoppedSync { await stopSync() }
 
-        // A staged item is unreadable by the exporter until SQLite commits its reference and clears the old queue.
         let newID = uploadToken.map { _ in UUID() }
         var oldID: UUID?
         if let uploadToken, let newID {
@@ -443,7 +492,9 @@ final class AppState: ObservableObject {
         candidate.selectedTypes = approvedTypes
         let discarded: (batches: Int, workoutRouteParts: Int)
         do {
-            discarded = try await store.saveDestinationWithDiscardCounts(candidate, replacingAuthorization: replacingAuthorization)
+            discarded = try await store.saveDestinationWithDiscardCounts(
+                candidate, authorization: authorization, previousAuthorization: previousAuthorization
+            )
         } catch {
             if let newID { try? keychain.deleteUploadToken(id: newID) }
             throw error
@@ -452,6 +503,7 @@ final class AppState: ObservableObject {
         candidate.selectedTypes = settings.selectedTypes // Keep unsaved UI edits as drafts.
         candidate.includeWorkoutRoutes = draftIncludeWorkoutRoutes
         settings = candidate
+        resumableBackfillRequest = try await store.resumableBackfillRequest()
         hasStoredToken = try hasTokenForCurrentStorageMode()
 
         if discarded.batches > 0 || discarded.workoutRouteParts > 0 {
@@ -588,35 +640,150 @@ final class AppState: ObservableObject {
 
     func backfill(start: Date, end: Date, mode: BackfillDataMode = .dailySummary) async {
         guard end > start else { return }
+        await runBackfill(start: start, end: end, mode: mode, resuming: nil)
+    }
+
+    func resumeBackfill() async {
+        guard let request = resumableBackfillRequest else { return }
+        guard let reason = backfillResumeUnavailableReason else {
+            await runBackfill(start: request.start, end: request.end, mode: request.mode, resuming: request)
+            return
+        }
+        backfillError = reason
+    }
+
+    private func runBackfill(
+        start: Date, end: Date, mode: BackfillDataMode, resuming: ResumableBackfillRequest?
+    ) async {
         await runBusy(stoppable: true, foregroundSync: .historical) { [self] in
             backfillProgress = 0
             backfillError = nil
-            let types = approvedTypes
-            let typesPerChunk = Double(max(1, types.count))
-            let chunks = BackfillSync.chunks(start: start, end: end)
-            let total = Double(chunks.count)
+            let types = resuming?.selectedTypes ?? approvedTypes
+            guard let store, let syncEngine else { throw APIClientError.invalidResponse }
+            let configuration = try await uploadConfiguration()
+            try await ensureHealthPermissionsRequested()
+            let includeRoutes = await shouldReadWorkoutRoutes(
+                destination: configuration.destination,
+                appVersion: configuration.workoutRouteCapabilityVersion
+            )
+            let request: ResumableBackfillRequest
+            if let resuming {
+                guard resuming.destination == configuration.destination else { throw BackfillResumeError.destinationChanged }
+                guard resuming.selectedTypes == approvedTypes else { throw BackfillResumeError.selectedTypesChanged }
+                guard resuming.includeWorkoutRoutes == includeRoutes else { throw BackfillResumeError.workoutRouteSelectionChanged }
+                request = resuming
+            } else {
+                request = ResumableBackfillRequest(
+                    start: start,
+                    end: end,
+                    mode: mode,
+                    selectedTypes: types,
+                    destination: configuration.destination,
+                    includeWorkoutRoutes: includeRoutes
+                )
+            }
+            try await store.saveResumableBackfillRequest(request)
+            resumableBackfillRequest = request
+            let calendar = request.calendar
+            let requestedRange = SyncDateRange(start: start, end: end)
+            let chunks = BackfillSync.chunks(start: start, end: end, calendar: calendar)
+            let scope = request.scopeKey
+            var checkpoints = try await store.historyImportCheckpoints(scopeKey: scope)
+            let hadExistingCheckpoints = !checkpoints.isEmpty
+            let totalUnits = Double(max(1, chunks.count * types.count))
+            var completedUnits = checkpoints.values.filter(\.isComplete).count
+            backfillProgress = min(0.99, Double(completedUnits) / totalUnits)
             var uploadedAny = false
+
+            let pending = await syncEngine.uploadPending(configuration: configuration)
+            guard pending.failedCount == 0 else {
+                throw BackfillSyncError.uploadFailed(pending.lastFailure ?? "Queued uploads could not be resumed.")
+            }
+            if includeRoutes { try await syncEngine.uploadPendingWorkoutRoutes(configuration: configuration) }
+
             for (index, chunk) in chunks.enumerated() {
                 do {
-                    guard let store else { throw APIClientError.invalidResponse }
-                    let configuration = try await uploadConfiguration()
-                    try await ensureHealthPermissionsRequested()
-                    let deviceID = try await store.deviceID()
-                    try await healthKit.forEachBackfillBatch(
+                    let unitKey: (HealthDataType) -> String = { "\(index):\($0.rawValue)" }
+                    let completedTypes = Set(types.filter { checkpoints[unitKey($0)]?.isComplete == true })
+                    if completedTypes.count == types.count { continue }
+                    let startingAnchors = Dictionary(uniqueKeysWithValues: types.compactMap { type in
+                        checkpoints[unitKey(type)]?.anchor.map { (type, $0) }
+                    })
+                    var pageCounts: [String: Int] = [:]
+                    try await healthKit.forEachBackfillPage(
                         types: types, start: chunk.start, end: chunk.end, mode: mode,
-                        includeWorkoutRoutes: await shouldReadWorkoutRoutes(
-                            destination: configuration.destination,
-                            appVersion: configuration.workoutRouteCapabilityVersion
-                        ),
-                        onTypesCompleted: { [weak self] count in
-                            self?.backfillProgress = (Double(index) + Double(count) / typesPerChunk) / total
-                        }
-                    ) { fetchResult in
-                        let uploaded = try await self.uploadFetchResult(
-                            fetchResult, deviceID: deviceID, start: chunk.start, end: chunk.end,
-                            configuration: configuration
+                        includeWorkoutRoutes: includeRoutes,
+                        calendar: calendar,
+                        requestedRange: requestedRange,
+                        startingAnchors: startingAnchors,
+                        completedTypes: completedTypes
+                    ) { page in
+                        try Task.checkCancellation()
+                        let payload = try self.normalizer.payload(
+                            deviceID: configuration.deviceID,
+                            dateRange: SyncDateRange(start: chunk.start, end: chunk.end),
+                            timezone: calendar.timeZone.identifier,
+                            quantitySamples: page.fetchResult.quantitySamples,
+                            sleepSamples: page.fetchResult.sleepSamples,
+                            categorySamples: page.fetchResult.categorySamples,
+                            workoutSamples: page.fetchResult.workoutSamples,
+                            deletions: page.deletions
                         )
-                        uploadedAny = uploadedAny || uploaded
+                        let units = Set(page.anchors.keys).union(page.completedTypes)
+                        guard !units.isEmpty else { throw HealthKitManagerError.missingAnchor }
+                        let updates = units.map { type in
+                            HistoryImportCheckpoint(
+                                unit: unitKey(type),
+                                anchor: page.anchors[type] ?? checkpoints[unitKey(type)]?.anchor,
+                                isComplete: page.completedTypes.contains(type)
+                            )
+                        }
+                        let routePayloads = includeRoutes
+                            ? WorkoutRouteUploadPayload.make(
+                                routes: page.fetchResult.workoutRoutes,
+                                deletedRouteIDs: [],
+                                deviceID: configuration.deviceID
+                            )
+                            : []
+                        _ = try await store.stageHistoryImportPage(
+                            payload,
+                            destination: configuration.destination,
+                            scopeKey: scope,
+                            checkpoints: updates,
+                            routePayloads: routePayloads,
+                            routeAppVersion: includeRoutes ? configuration.workoutRouteCapabilityVersion : nil
+                        )
+                        for warning in page.fetchResult.workoutRouteWarnings {
+                            try? await store.appendLog(SyncLogEntry(level: .warning, message: warning))
+                        }
+                        for update in updates {
+                            let wasComplete = checkpoints[update.unit]?.isComplete == true
+                            checkpoints[update.unit] = update
+                            if update.isComplete && !wasComplete { completedUnits += 1 }
+                        }
+                        if !payload.isEmpty {
+                            uploadedAny = true
+                            try await store.appendLog(SyncLogEntry(level: .info, message: SyncLogMessages.queued(payload, destination: configuration.destination)))
+                        }
+                        if !routePayloads.isEmpty { uploadedAny = true }
+                        try Task.checkCancellation()
+                        let result = await syncEngine.uploadPending(configuration: configuration)
+                        try Task.checkCancellation()
+                        guard result.failedCount == 0 else {
+                            throw BackfillSyncError.uploadFailed(result.lastFailure ?? "A staged history page could not be uploaded.")
+                        }
+                        if includeRoutes { try await syncEngine.uploadPendingWorkoutRoutes(configuration: configuration) }
+
+                        for type in units {
+                            let key = unitKey(type)
+                            pageCounts[key, default: 0] += 1
+                        }
+                        let activeFraction = units.reduce(0.0) { partial, type in
+                            let key = unitKey(type)
+                            guard checkpoints[key]?.isComplete != true else { return partial }
+                            return partial + min(0.9, Double(pageCounts[key, default: 0]) * 0.1)
+                        }
+                        backfillProgress = min(0.99, (Double(completedUnits) + activeFraction) / totalUnits)
                     }
                 } catch {
                     if !Task.isCancelled {
@@ -624,12 +791,18 @@ final class AppState: ObservableObject {
                     }
                     throw error
                 }
-                backfillProgress = min(1, Double(index + 1) / total)
             }
-            if !uploadedAny {
-                try await store?.appendLog(SyncLogEntry(level: .info, message: HealthSyncUserMessages.noSamplesFoundForDateRange))
+            let remaining = await syncEngine.uploadPending(configuration: configuration)
+            guard remaining.failedCount == 0 else {
+                throw BackfillSyncError.uploadFailed(remaining.lastFailure ?? "Queued uploads could not be resumed.")
+            }
+            if includeRoutes { try await syncEngine.uploadPendingWorkoutRoutes(configuration: configuration) }
+            if !uploadedAny && !hadExistingCheckpoints {
+                try await store.appendLog(SyncLogEntry(level: .info, message: HealthSyncUserMessages.noSamplesFoundForDateRange))
             }
             try Task.checkCancellation()
+            try await store.clearHistoryImportProgress(scopeKey: scope)
+            resumableBackfillRequest = nil
             backfillProgress = 1
             await refresh()
         }
@@ -691,8 +864,7 @@ final class AppState: ObservableObject {
         await runBusy { [self] in
             guard let store else { throw APIClientError.invalidResponse }
             let cleared = try await store.clearPendingBatches()
-            let routeBatches = try await store.clearWorkoutRouteBatches(destination: nil)
-            let message = "Cleared pending queue: discarded \(PendingQueueLabel.records(cleared.records)) in \(PendingQueueLabel.batches(cleared.batches)) and \(routeBatches) workout route parts."
+            let message = "Cleared pending queue: discarded \(PendingQueueLabel.records(cleared.records)) in \(PendingQueueLabel.batches(cleared.batches)) and \(cleared.workoutRouteParts) workout route parts."
             try await store.appendLog(SyncLogEntry(level: .info, message: message))
             actionFeedback = HealthActionFeedback(kind: .info, message: message)
         }
@@ -952,6 +1124,21 @@ final class AppState: ObservableObject {
         return mode == .hostedHealthSync ? try keychain.readHostedIngestToken() : nil
     }
 
+    private func uploadAuthorizationKey() throws -> SymmetricKey {
+        if let stored = try keychain.readUploadAuthorizationKey(), let data = Data(base64Encoded: stored), data.count == 32 {
+            return SymmetricKey(data: data)
+        }
+        let key = SymmetricKey(size: .bits256)
+        try keychain.saveUploadAuthorizationKey(key.withUnsafeBytes { Data($0).base64EncodedString() })
+        return key
+    }
+
+    private static func uploadAuthorization(for mode: StorageMode, destination: String, token: String, key: SymmetricKey) -> String {
+        let token = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        let identity = Data("\(mode.rawValue):\(destination.utf8.count):\(destination):\(token)".utf8)
+        return Data(HMAC<SHA256>.authenticationCode(for: identity, using: key)).base64EncodedString()
+    }
+
     private func hasTokenForCurrentStorageMode() throws -> Bool {
         guard let mode = settings.storageMode else { return false }
         let token = try readUploadToken(for: mode)
@@ -1100,6 +1287,7 @@ final class AppState: ObservableObject {
         } catch where !Task.isCancelled && !(error is CancellationError) {
             let message = userMessage(from: error)
             lastError = message
+            if let foregroundSync, case .historical = foregroundSync { backfillError = message }
             actionFeedback = .failure(message)
             try? await store?.appendLog(SyncLogEntry(level: .error, message: message))
         } catch {
