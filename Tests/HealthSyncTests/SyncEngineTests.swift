@@ -1546,12 +1546,17 @@ private final class NetworkRecordingURLProtocol: URLProtocol {
     private static let lock = NSLock()
     private static var recorded: [String] = []
     private static var delayedRejection: NetworkRecordingURLProtocol?
+    private static var pausedResponses: [() -> Void] = []
+    private static var pausesHostedReset = false
     static var requests: [String] { lock.withLock { recorded } }
     static var hasDelayedRejection: Bool { lock.withLock { delayedRejection != nil } }
-    static func reset() {
+    static var pausedRequestCount: Int { lock.withLock { pausedResponses.count } }
+    static func reset(pausesHostedReset: Bool = false) {
         lock.withLock {
             recorded = []
             delayedRejection = nil
+            pausedResponses.removeAll()
+            self.pausesHostedReset = pausesHostedReset
         }
     }
 
@@ -1565,6 +1570,15 @@ private final class NetworkRecordingURLProtocol: URLProtocol {
         let response = HTTPURLResponse(url: url, statusCode: 422, httpVersion: nil, headerFields: nil)!
         pending.client?.urlProtocol(pending, didReceive: response, cacheStoragePolicy: .notAllowed)
         pending.client?.urlProtocolDidFinishLoading(pending)
+    }
+
+    static func releasePausedRequests() {
+        let responses = lock.withLock {
+            let responses = pausedResponses
+            pausedResponses.removeAll()
+            return responses
+        }
+        responses.forEach { $0() }
     }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
@@ -1585,7 +1599,8 @@ private final class NetworkRecordingURLProtocol: URLProtocol {
             return
         case ("stall.example", _): return // The active sync stays in flight until Save stops it.
         case ("reject.example", _): body = #"{"ok":false,"received":0,"duplicates":0}"#
-        case ("mine.example", _), ("alternate.example", _): body = #"{"ok":true,"received":0,"duplicates":0}"#
+        case ("mine.example", _), ("alternate.example", _), ("pause.example", _):
+            body = #"{"ok":true,"received":0,"duplicates":0}"#
         case ("api.healthysync.app", "/api/hosted/agent-token"):
             body = #"{"workspace_id":"existing","agent_endpoint":"https://api.healthysync.app/api/agent/health-data","agent_token":"refreshed"}"#
         case ("api.healthysync.app", "/api/hosted/workspaces/reset"):
@@ -1594,10 +1609,19 @@ private final class NetworkRecordingURLProtocol: URLProtocol {
             client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
             return
         }
-        let response = HTTPURLResponse(url: url, statusCode: statusCode, httpVersion: nil, headerFields: nil)!
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data(body.utf8))
-        client?.urlProtocolDidFinishLoading(self)
+        let sendResponse = { [self] in
+            let response = HTTPURLResponse(url: url, statusCode: statusCode, httpVersion: nil, headerFields: nil)!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data(body.utf8))
+            client?.urlProtocolDidFinishLoading(self)
+        }
+        let paused = Self.lock.withLock {
+            let isHostedReset = url.host == "api.healthysync.app" && url.path == "/api/hosted/workspaces/reset"
+            guard url.host == "pause.example" || (Self.pausesHostedReset && isHostedReset) else { return false }
+            Self.pausedResponses.append(sendResponse)
+            return true
+        }
+        if !paused { sendResponse() }
     }
     override func stopLoading() {}
 }
@@ -1809,6 +1833,7 @@ final class StorageOptInAppStateTests: XCTestCase {
         var settings = syncReadySettings(mode: .customBackend, backendURL: "https://mine.example")
         settings.syncFrequency = .manualOnly
         settings.hasRequestedHealthPermissions = false
+        settings.syncOnOpenEnabled = true
         try await store.saveSettings(settings)
         let batch = pendingBatch(for: "https://mine.example")
         try await store.enqueueBatch(batch)
@@ -1833,6 +1858,7 @@ final class StorageOptInAppStateTests: XCTestCase {
         let store = try SQLiteLocalStore(url: url)
         var settings = syncReadySettings(mode: .customBackend, backendURL: "https://mine.example")
         settings.selectedTypes = [.stepCount]
+        settings.syncOnOpenEnabled = true
         try await store.saveSettings(settings)
         let keychain = MemoryKeychain()
         keychain.tokens[customTokenID] = "confirmed-token"
@@ -1977,7 +2003,9 @@ final class StorageOptInAppStateTests: XCTestCase {
     func testAutomaticSyncDoesNotStartWithoutDestinationEvenWithHealthAccess() async throws {
         let url = databaseURL()
         let seed = try SQLiteLocalStore(url: url)
-        try await seed.saveSettings(syncReadySettings(mode: nil))
+        var settings = syncReadySettings(mode: nil)
+        settings.syncOnOpenEnabled = true
+        try await seed.saveSettings(settings)
         try await seed.enqueueBatch(pendingBatch(for: AppSettings.hostedBackendURL))
         let keychain = MemoryKeychain()
         keychain.hostedIngestToken = "old-hosted-token"
@@ -1991,6 +2019,101 @@ final class StorageOptInAppStateTests: XCTestCase {
         XCTAssertNil(appState.lastError)
         XCTAssertNil(appState.status.lastAttemptedSyncAt)
         XCTAssertEqual(NetworkRecordingURLProtocol.requests, [])
+    }
+
+    func testOpenSyncRunsIndependentlyOfManualBackgroundFrequency() async throws {
+        let url = databaseURL()
+        let store = try SQLiteLocalStore(url: url)
+        var settings = syncReadySettings(mode: .customBackend, backendURL: "https://mine.example")
+        settings.syncFrequency = .manualOnly
+        settings.syncOnOpenEnabled = false
+        try await store.saveSettings(settings)
+        try await store.enqueueBatch(pendingBatch(for: "https://mine.example"))
+        let keychain = MemoryKeychain()
+        keychain.tokens[customTokenID] = "confirmed-token"
+        let appState = makeAppState(databaseURL: url, keychain: keychain)
+        await appState.bootstrap()
+
+        await appState.performBackgroundSync()
+        await appState.sceneDidBecomeActive()
+        XCTAssertTrue(NetworkRecordingURLProtocol.requests.isEmpty)
+
+        await appState.setSyncOnOpenEnabled(true)
+        await appState.performBackgroundSync()
+        XCTAssertTrue(NetworkRecordingURLProtocol.requests.isEmpty)
+        await appState.sceneDidBecomeActive()
+
+        XCTAssertEqual(NetworkRecordingURLProtocol.requests, ["https://mine.example/api/apple-health/sync"])
+        let diagnostics = try await store.recentSyncDiagnostics()
+        XCTAssertEqual(diagnostics.first { $0.source == .appOpen }?.outcome, .completed)
+        XCTAssertEqual(diagnostics.first { $0.source == .bgAppRefresh && $0.kind == .sync }?.outcome, .skipped)
+        XCTAssertEqual(appState.settings.syncFrequency, .manualOnly)
+        XCTAssertTrue(appState.settings.syncOnOpenEnabled)
+        let persistedSettings = try await store.loadSettings()
+        XCTAssertTrue(persistedSettings.syncOnOpenEnabled)
+        XCTAssertEqual(persistedSettings.syncFrequency, .manualOnly)
+
+        let restartedAppState = makeAppState(databaseURL: url, keychain: keychain)
+        await restartedAppState.bootstrap()
+        XCTAssertTrue(restartedAppState.settings.syncOnOpenEnabled)
+        XCTAssertEqual(restartedAppState.settings.syncFrequency, .manualOnly)
+    }
+
+    func testOpenSyncOptOutDoesNotStopBackgroundObserverSync() async throws {
+        let url = databaseURL()
+        let store = try SQLiteLocalStore(url: url)
+        let destination = "https://mine.example"
+        var settings = syncReadySettings(mode: .customBackend, backendURL: destination)
+        settings.syncFrequency = .dailyBestEffort
+        settings.syncOnOpenEnabled = false
+        try await store.saveSettings(settings)
+        try await store.enqueueBatch(pendingBatch(for: destination))
+        let keychain = MemoryKeychain()
+        keychain.tokens[customTokenID] = "confirmed-token"
+        let appState = makeAppState(databaseURL: url, keychain: keychain)
+
+        await appState.sceneDidBecomeActive()
+        XCTAssertTrue(NetworkRecordingURLProtocol.requests.isEmpty)
+        await appState.handleHealthKitObserverCallback(at: Date(), appState: .background, failed: false)
+
+        XCTAssertEqual(NetworkRecordingURLProtocol.requests, ["https://mine.example/api/apple-health/sync"])
+        let diagnostics = try await store.recentSyncDiagnostics()
+        XCTAssertEqual(diagnostics.first { $0.source == .appOpen }?.outcome, .skipped)
+        XCTAssertEqual(appState.lastBackgroundWake?.outcome, .completed)
+    }
+
+    func testOverlappingSceneActivationsCoalesceIntoOneIncrementalRun() async throws {
+        let url = databaseURL()
+        let store = try SQLiteLocalStore(url: url)
+        var settings = syncReadySettings(mode: .customBackend, backendURL: "https://pause.example")
+        settings.syncFrequency = .manualOnly
+        settings.syncOnOpenEnabled = true
+        try await store.saveSettings(settings)
+        try await store.enqueueBatch(pendingBatch(for: "https://pause.example"))
+        let keychain = MemoryKeychain()
+        keychain.tokens[customTokenID] = "confirmed-token"
+        let appState = makeAppState(databaseURL: url, keychain: keychain)
+        await appState.bootstrap()
+        defer { NetworkRecordingURLProtocol.releasePausedRequests() }
+
+        let firstActivation = Task { await appState.sceneDidBecomeActive() }
+        for _ in 0..<200 where NetworkRecordingURLProtocol.pausedRequestCount == 0 {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertEqual(NetworkRecordingURLProtocol.requests.count, 1)
+
+        let secondActivation = Task { await appState.sceneDidBecomeActive() }
+        for _ in 0..<200 where !appState.hasPendingIncrementalSync {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertTrue(appState.hasPendingIncrementalSync)
+        XCTAssertEqual(NetworkRecordingURLProtocol.requests.count, 1)
+
+        NetworkRecordingURLProtocol.releasePausedRequests()
+        await firstActivation.value
+        await secondActivation.value
+
+        XCTAssertEqual(NetworkRecordingURLProtocol.requests.count, 1)
     }
 
     func testSelectingHostedDraftAndApplyingFrequencyNeverUploadsToHosted() async throws {
@@ -2285,6 +2408,44 @@ final class StorageOptInAppStateTests: XCTestCase {
         XCTAssertEqual(appState.settings.hostedWorkspaceID, "replacement")
         XCTAssertEqual(appState.status.pendingUploadCount, 0)
         XCTAssertTrue(appState.logs.contains { $0.message.contains("won't be re-sent") })
+    }
+
+    func testOpenSyncPreferenceCanChangeOnlyAfterHostedResetCompletes() async throws {
+        NetworkRecordingURLProtocol.reset(pausesHostedReset: true)
+        let url = databaseURL()
+        let store = try SQLiteLocalStore(url: url)
+        var settings = syncReadySettings(mode: .hostedHealthSync)
+        settings.syncOnOpenEnabled = true
+        try await store.saveSettings(settings)
+        let keychain = MemoryKeychain()
+        keychain.hostedIngestToken = "old-hosted-token"
+        let appState = makeAppState(databaseURL: url, keychain: keychain)
+        await appState.bootstrap()
+
+        let reset = Task { await appState.resetHostedStorage() }
+        defer { NetworkRecordingURLProtocol.releasePausedRequests() }
+        for _ in 0..<200 where NetworkRecordingURLProtocol.pausedRequestCount == 0 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        guard NetworkRecordingURLProtocol.pausedRequestCount == 1 else {
+            reset.cancel()
+            return XCTFail("Expected the hosted reset to be in flight")
+        }
+
+        XCTAssertFalse(appState.canEditSyncOnOpen)
+        await appState.setSyncOnOpenEnabled(false)
+        XCTAssertTrue(appState.settings.syncOnOpenEnabled)
+        let duringReset = try await store.loadSettings()
+        XCTAssertTrue(duringReset.syncOnOpenEnabled)
+
+        NetworkRecordingURLProtocol.releasePausedRequests()
+        await reset.value
+        XCTAssertEqual(appState.settings.hostedWorkspaceID, "replacement")
+        XCTAssertTrue(appState.canEditSyncOnOpen)
+        await appState.setSyncOnOpenEnabled(false)
+        XCTAssertFalse(appState.settings.syncOnOpenEnabled)
+        let afterReset = try await store.loadSettings()
+        XCTAssertFalse(afterReset.syncOnOpenEnabled)
     }
 }
 
