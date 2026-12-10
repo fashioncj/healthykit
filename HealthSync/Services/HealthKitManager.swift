@@ -1,6 +1,22 @@
 import Foundation
 import HealthKit
 import CoreLocation
+import UIKit
+
+private func healthKitObserverAppStateAtEntry() -> SyncDiagnosticAppState {
+    func capture() -> SyncDiagnosticAppState {
+        MainActor.assumeIsolated {
+            switch UIApplication.shared.applicationState {
+            case .active: .foreground
+            case .background: .background
+            case .inactive: .inactive
+            @unknown default: .inactive
+            }
+        }
+    }
+
+    return Thread.isMainThread ? capture() : DispatchQueue.main.sync(execute: capture)
+}
 
 struct HealthKitFetchResult: Equatable {
     var quantitySamples: [HealthQuantitySampleDTO]
@@ -690,14 +706,13 @@ final class HealthKitManager: HealthKitSyncReading {
         types: Set<HealthDataType>,
         frequency: SyncFrequency,
         includeWorkoutRoutes: Bool = false,
-        onUpdate: @escaping @Sendable (HealthDataType) async -> Void,
-        onError: @escaping @Sendable (HealthDataType, Error) async -> Void = { _, _ in }
-    ) async throws {
+        onUpdate: @escaping @Sendable (HealthDataType, Date, SyncDiagnosticAppState, Bool) async -> Void
+    ) async throws -> Bool {
         guard isHealthDataAvailable else {
             throw HealthKitManagerError.healthDataUnavailable
         }
         await stopObserverQueries(disabling: Set(HealthDataType.allCases))
-        guard let updateFrequency = healthKitUpdateFrequency(for: frequency) else { return }
+        guard let updateFrequency = healthKitUpdateFrequency(for: frequency) else { return false }
 
         var observedTypes = types.compactMap { type in
             HealthKitTypeRegistry.sampleType(for: type).map { (type, $0) }
@@ -705,18 +720,15 @@ final class HealthKitManager: HealthKitSyncReading {
         if includeWorkoutRoutes, types.contains(.workouts) {
             observedTypes.append((.workouts, HKSeriesType.workoutRoute()))
         }
+        var skippedSetupType = false
         for (type, sampleType) in observedTypes {
             let query = HKObserverQuery(sampleType: sampleType, predicate: nil) { _, completionHandler, error in
-                if let error {
-                    Task {
-                        await onError(type, error)
-                        completionHandler()
-                    }
-                    return
-                }
+                let callbackAt = Date()
+                let callbackAppState = healthKitObserverAppStateAtEntry()
+                let callbackFailed = error != nil
                 Task {
-                    await onUpdate(type)
-                    completionHandler()
+                    defer { completionHandler() }
+                    await onUpdate(type, callbackAt, callbackAppState, callbackFailed)
                 }
             }
             healthStore.execute(query)
@@ -727,12 +739,14 @@ final class HealthKitManager: HealthKitSyncReading {
             } catch {
                 healthStore.stop(query)
                 if HealthKitReadErrorPolicy.shouldSkipType(error) {
+                    skippedSetupType = true
                     continue
                 }
                 await stopObserverQueries(disabling: types)
                 throw error
             }
         }
+        return skippedSetupType
     }
 
     func stopObserverQueries(disabling types: Set<HealthDataType> = []) async {
@@ -778,15 +792,52 @@ final class HealthKitManager: HealthKitSyncReading {
         }
     }
 
+    func dailyStatistics(
+        types: Set<HealthDataType>, start: Date, end: Date, calendar: Calendar, dataThrough: Date
+    ) async throws -> [HealthQuantitySampleDTO] {
+        guard isHealthDataAvailable else { throw HealthKitManagerError.healthDataUnavailable }
+        let predicate = Self.dailyStatisticsPredicate(start: start, end: end, dataThrough: dataThrough)
+        let anchor = Self.dailyStatisticsAnchor(start: start, calendar: calendar)
+        var result: [HealthQuantitySampleDTO] = []
+        for type in types.sorted(by: { $0.rawValue < $1.rawValue }) {
+            try Task.checkCancellation()
+            guard [.stepCount, .activeEnergy, .basalEnergy].contains(type) else {
+                throw HealthKitManagerError.unsupportedType(type)
+            }
+            result += try await aggregatedQuantitySamples(
+                for: type, start: start, end: end, strategy: .dailySum,
+                calendar: calendar, queryPredicate: predicate, queryAnchor: anchor
+            )
+        }
+        try Task.checkCancellation()
+        return result
+    }
+
+    static func dailyStatisticsAnchor(start: Date, calendar: Calendar) -> Date {
+        let midnight = DateComponents(hour: 0, minute: 0, second: 0)
+        if calendar.date(start, matchesComponents: midnight) { return start }
+        // A skipped midnight must not shift every bucket to 01:00.
+        return calendar.nextDate(after: start, matching: midnight, matchingPolicy: .strict) ?? start
+    }
+
+    static func dailyStatisticsPredicate(start: Date, end: Date, dataThrough: Date) -> NSPredicate {
+        let overlapsPeriod = HKQuery.predicateForSamples(withStart: start, end: min(end, dataThrough), options: [])
+        guard dataThrough < end else { return overlapsPeriod }
+        let recordedByCutoff = HKQuery.predicateForSamples(withStart: nil, end: dataThrough, options: [.strictEndDate])
+        return NSCompoundPredicate(andPredicateWithSubpredicates: [overlapsPeriod, recordedByCutoff])
+    }
+
     private func aggregatedQuantitySamples(
         for type: HealthDataType,
         start: Date,
         end: Date,
         strategy: BackfillQuantityAggregationStrategy,
         calendar: Calendar = .current,
-        requestedRange: SyncDateRange? = nil
+        requestedRange: SyncDateRange? = nil,
+        queryPredicate: NSPredicate? = nil,
+        queryAnchor: Date? = nil
     ) async throws -> [HealthQuantitySampleDTO] {
-        if let backfillAggregateReader {
+        if queryPredicate == nil, let backfillAggregateReader {
             return try await backfillAggregateReader(type, start, end, strategy, calendar)
         }
         guard
@@ -796,15 +847,15 @@ final class HealthKitManager: HealthKitSyncReading {
             throw HealthKitManagerError.unsupportedType(type)
         }
 
-        let dayStart = calendar.startOfDay(for: start)
+        let anchor = queryAnchor ?? calendar.startOfDay(for: start)
         let chunk = SyncDateRange(start: start, end: end)
-        let predicate = Self.backfillAggregatePredicate(chunk: chunk, requestedRange: requestedRange ?? chunk)
+        let predicate = queryPredicate ?? Self.backfillAggregatePredicate(chunk: chunk, requestedRange: requestedRange ?? chunk)
         let collection = try await statisticsCollection(
             for: type,
             quantityType: quantityType,
             predicate: predicate,
             options: strategy.statisticsOptions,
-            anchorDate: dayStart,
+            anchorDate: anchor,
             intervalComponents: DateComponents(calendar: calendar, timeZone: calendar.timeZone, day: 1)
         )
 
