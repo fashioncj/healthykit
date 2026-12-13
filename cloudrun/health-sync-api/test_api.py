@@ -177,15 +177,30 @@ def test_actual_swift_normalizer_payload(setup):
 
 def test_unmodified_upstream_swift_contract(setup):
     from pathlib import Path
+
+    fixture = Path(__file__).resolve().parents[2] / 'validation/upstream-swift-v2.json'
+    check_swift_upload(setup, fixture)
+
+
+def test_current_swift_upload(setup):
+    import os
+    from pathlib import Path
+
+    path = os.environ.get('HEALTHBRIDGE_CONTRACT_OUTPUT')
+    if not path:
+        pytest.skip('Run scripts/check_backend_release.sh to compile the Swift upload fixture')
+    check_swift_upload(setup, Path(path))
+
+
+def check_swift_upload(setup, fixture):
+    from datetime import datetime
+
     c, storage = setup
-    p = json.loads(
-        (Path(__file__).resolve().parents[2] / 'validation/upstream-swift-v2.json').read_text()
-    )
+    p = json.loads(fixture.read_text())
     r = c.post('/api/apple-health/sync', headers=U, json=p)
     assert r.status_code == 200
     received = storage.calls[0][1]['p_batch']
     assert received['schema_version'] == 2
-    from datetime import datetime
     for actual, expected in zip(received['metrics'], p['metrics'], strict=True):
         for key, value in expected.items():
             if key in ('start_at', 'end_at'):
