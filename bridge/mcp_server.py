@@ -9,7 +9,9 @@ mcp = FastMCP("health-bridge")
 TYPES = ["oxygen_saturation", "heart_rate", "hrv_sdnn", "sleep_analysis", "respiratory_rate"]
 
 @mcp.tool(annotations={"readOnlyHint": True, "destructiveHint": False})
-def health_samples(metric_type: str, start: str, end: str, limit: int = 100, offset: int = 0) -> dict:
+def health_samples(
+    metric_type: str, start: str, end: str, limit: int = 100, offset: int = 0
+) -> dict:
     """Query individual HealthKit samples with source, dates and metadata.
     SpO2 records are discrete measurements, never a continuous monitor.
     Oxygen saturation uses unit fraction (0.975 = 97.5%); respect the returned unit.
@@ -25,16 +27,26 @@ def health_samples(metric_type: str, start: str, end: str, limit: int = 100, off
     u = urlparse(base)
     if u.username or u.password or u.query or u.fragment or not u.hostname:
         raise ValueError("Invalid API URL")
-    if u.scheme != "https" and not (u.scheme == "http" and u.hostname in ("localhost", "127.0.0.1", "::1")):
+    if u.scheme != "https" and not (
+        u.scheme == "http" and u.hostname in ("localhost", "127.0.0.1", "::1")
+    ):
         raise ValueError("HTTPS required outside localhost")
     token = os.environ["HEALTH_READ_TOKEN"]
     if not token:
         raise ValueError("Read token required")
     # Redirects disabled: never forward credentials to another destination.
     with httpx.Client(timeout=20, follow_redirects=False, trust_env=False) as client:
-        response = client.get(base + "/api/agent/metrics",
+        response = client.get(
+            base + "/api/agent/metrics",
             headers={"Authorization": "Bearer " + token},
-            params={"type": metric_type, "from": start, "to": end, "limit": limit, "offset": offset})
+            params={
+                "type": metric_type,
+                "from": start,
+                "to": end,
+                "limit": limit,
+                "offset": offset,
+            },
+        )
         if response.status_code != 200:
             raise ValueError(f"Health API returned status {response.status_code}")
         data = response.json()

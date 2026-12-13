@@ -22,8 +22,12 @@ class CloudBaseOAuthStore(BaseStore):
             return None
         return ManagedEntry(
             value=entry['value'],
-            created_at=datetime.fromisoformat(entry['created_at']) if entry.get('created_at') else None,
-            expires_at=datetime.fromisoformat(entry['expires_at']) if entry.get('expires_at') else None,
+            created_at=datetime.fromisoformat(entry['created_at'])
+            if entry.get('created_at')
+            else None,
+            expires_at=datetime.fromisoformat(entry['expires_at'])
+            if entry.get('expires_at')
+            else None,
         )
 
     async def _put_managed_entry(self, *, collection, key, managed_entry):

@@ -47,7 +47,9 @@ class CloudBaseStorage:
             data = Batch.model_validate(payload.model_dump(mode='json')).model_dump(mode='json')
         except ValidationError:
             raise HTTPException(422, 'Invalid request payload') from None
-        digest = hashlib.sha256(json.dumps(data, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode()).hexdigest()
+        digest = hashlib.sha256(
+            json.dumps(data, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode()
+        ).hexdigest()
         result = self._rpc('healthbridge_ingest', {'p_batch': data, 'p_hash': digest})
         if result.get('ok') is not True:
             raise HTTPException(503, 'Invalid storage acknowledgement')
@@ -61,9 +63,15 @@ class CloudBaseStorage:
                 raise HTTPException(422, 'Timezone required')
         if start_at and end_at and start_at >= end_at:
             raise HTTPException(422, 'Ordered date range required')
-        args = {'p_kind': kind, 'p_type': metric_type or activity_type, 'p_device': device_id,
-                'p_from': start_at.isoformat() if start_at else None,
-                'p_to': end_at.isoformat() if end_at else None, 'p_limit': limit, 'p_offset': offset}
+        args = {
+            'p_kind': kind,
+            'p_type': metric_type or activity_type,
+            'p_device': device_id,
+            'p_from': start_at.isoformat() if start_at else None,
+            'p_to': end_at.isoformat() if end_at else None,
+            'p_limit': limit,
+            'p_offset': offset,
+        }
         result = self._rpc('healthbridge_read_official', args)
         return response_model.model_validate({'workspace_id': workspace_id, **result})
 
