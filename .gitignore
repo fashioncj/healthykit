@@ -20,3 +20,9 @@ npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 web/*.tsbuildinfo
+.healthsync-backups/
+.wrangler/
+supabase/.temp/
+cloudflare/.dev.vars*
+cloudflare/worker-configuration.d.ts
+.build/

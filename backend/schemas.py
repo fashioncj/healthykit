@@ -1,13 +1,46 @@
+"""Request and response shapes of the HealthSync backend API.
+
+Field names are the wire contract with the iOS app and agent clients, so they never change.
+Every limit on a request field lives here as a named constant, because the schema is where
+untrusted input is validated before any of our code relies on it.
+"""
+
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 JsonMetadata = dict[str, object]
+
+# A whole route export, across all of its parts, holds at most this many points.
+WORKOUT_ROUTE_POINTS_PER_EXPORT_MAX = 100_000
+# One route upload request holds at most this many points.
+WORKOUT_ROUTE_PART_POINTS_MAX = 2_000
+# A route is split into at most this many parts, numbered from one.
+WORKOUT_ROUTE_PARTS_MAX = 10_000
+# One request deletes at most this many routes.
+WORKOUT_ROUTE_DELETED_IDS_MAX = 2_000
+# One sync request holds at most this many records, counting metrics, workouts and deletions
+# together. It matches the hosted Worker's limit and is far above the 100 records that the app
+# puts in one batch, so no app upload ever reaches it.
+SYNC_PAYLOAD_RECORDS_MAX = 10_000
+# These lengths match the columns that store the values.
+DEVICE_ID_LENGTH_MAX = 128
+ROUTE_TEXT_LENGTH_MAX = 256
+
+assert WORKOUT_ROUTE_PART_POINTS_MAX <= WORKOUT_ROUTE_POINTS_PER_EXPORT_MAX
+assert WORKOUT_ROUTE_PARTS_MAX >= 1
+
+
+def _route_utc_datetime(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        # A timestamp without a zone is read as UTC, as the app always sends UTC.
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
 
 
 class SyncDateRange(BaseModel):
@@ -41,6 +74,88 @@ class HealthWorkoutIn(BaseModel):
     metadata: JsonMetadata = Field(default_factory=dict)
 
 
+class HealthWorkoutRoutePoint(BaseModel):
+    t: datetime
+    lat: float = Field(ge=-90, le=90, allow_inf_nan=False)
+    lon: float = Field(ge=-180, le=180, allow_inf_nan=False)
+    alt: float | None = Field(default=None, allow_inf_nan=False)
+    h_acc: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    v_acc: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    speed: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    course: float | None = Field(default=None, ge=0, le=360, allow_inf_nan=False)
+
+
+class HealthWorkoutRouteIn(BaseModel):
+    device_id: str = Field(min_length=1, max_length=DEVICE_ID_LENGTH_MAX)
+    export_id: UUID
+    route_id: str | None = Field(default=None, min_length=1, max_length=ROUTE_TEXT_LENGTH_MAX)
+    workout_id: str | None = Field(default=None, min_length=1, max_length=ROUTE_TEXT_LENGTH_MAX)
+    start_at: datetime | None = None
+    end_at: datetime | None = None
+    source_name: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=ROUTE_TEXT_LENGTH_MAX,
+    )
+    part: int | None = Field(default=None, ge=1, le=WORKOUT_ROUTE_PARTS_MAX)
+    parts: int | None = Field(default=None, ge=1, le=WORKOUT_ROUTE_PARTS_MAX)
+    points: list[HealthWorkoutRoutePoint] = Field(
+        default_factory=list,
+        max_length=WORKOUT_ROUTE_PART_POINTS_MAX,
+    )
+    deleted_route_ids: list[str] = Field(
+        default_factory=list,
+        max_length=WORKOUT_ROUTE_DELETED_IDS_MAX,
+    )
+
+    @model_validator(mode="after")
+    def validate_route_part(self) -> HealthWorkoutRouteIn:
+        # Request bodies are untrusted, so every check here raises a validation error (422).
+        if self.has_route_part():
+            self.validate_route_part_fields()
+        elif not self.deleted_route_ids:
+            raise ValueError("A route part or at least one deleted route ID is required")
+        if len(set(self.deleted_route_ids)) != len(self.deleted_route_ids):
+            raise ValueError("deleted_route_ids must not contain duplicates")
+        return self
+
+    def has_route_part(self) -> bool:
+        route_fields = (
+            self.route_id,
+            self.workout_id,
+            self.start_at,
+            self.end_at,
+            self.source_name,
+            self.part,
+            self.parts,
+        )
+        for value in route_fields:
+            if value is not None:
+                return True
+        return bool(self.points)
+
+    def validate_route_part_fields(self) -> None:
+        missing_message = "Route uploads require route_id, workout_id, part, parts, and points"
+        if self.route_id is None:
+            raise ValueError(missing_message)
+        if self.workout_id is None:
+            raise ValueError(missing_message)
+        if self.part is None:
+            raise ValueError(missing_message)
+        if self.parts is None:
+            raise ValueError(missing_message)
+        if not self.points:
+            raise ValueError(missing_message)
+        if self.part > self.parts:
+            raise ValueError("part must be between 1 and parts")
+        if self.start_at is not None:
+            if self.end_at is not None:
+                end_at = _route_utc_datetime(self.end_at)
+                start_at = _route_utc_datetime(self.start_at)
+                if end_at < start_at:
+                    raise ValueError("end_at must be greater than or equal to start_at")
+
+
 class HealthRecordDeletionIn(BaseModel):
     id: str
     kind: Literal["metric", "workout"]
@@ -54,9 +169,22 @@ class SyncPayloadIn(BaseModel):
     source: str
     schema_version: int
     date_range: SyncDateRange
-    metrics: list[HealthMetricIn] = Field(default_factory=list)
-    workouts: list[HealthWorkoutIn] = Field(default_factory=list)
-    deletions: list[HealthRecordDeletionIn] = Field(default_factory=list)
+    # Each list is bounded on its own while it is read; the route then checks their total.
+    metrics: list[HealthMetricIn] = Field(
+        default_factory=list, max_length=SYNC_PAYLOAD_RECORDS_MAX
+    )
+    workouts: list[HealthWorkoutIn] = Field(
+        default_factory=list, max_length=SYNC_PAYLOAD_RECORDS_MAX
+    )
+    deletions: list[HealthRecordDeletionIn] = Field(
+        default_factory=list, max_length=SYNC_PAYLOAD_RECORDS_MAX
+    )
+
+    def records_count(self) -> int:
+        count = len(self.metrics) + len(self.workouts) + len(self.deletions)
+        assert count >= 0
+        assert count <= 3 * SYNC_PAYLOAD_RECORDS_MAX
+        return count
 
 
 class UploadResult(BaseModel):
@@ -64,6 +192,13 @@ class UploadResult(BaseModel):
     received: int
     duplicates: int
     deleted: int = 0
+
+
+class WorkoutRouteUploadResult(BaseModel):
+    ok: bool
+    completed: int
+    duplicates: int
+    deleted: int
 
 
 class HostedWorkspaceCreate(BaseModel):
@@ -145,6 +280,23 @@ class HealthWorkoutOut(BaseModel):
     source_bundle_id: str | None
     metadata: JsonMetadata
     export_id: str
+
+
+class HealthWorkoutRouteOut(BaseModel):
+    device_id: str
+    route_id: str
+    workout_id: str
+    start_at: datetime
+    end_at: datetime
+    source_name: str | None
+    points: list[HealthWorkoutRoutePoint]
+    export_id: str
+
+
+class WorkoutRouteListResponse(BaseModel):
+    workspace_id: str
+    workout_id: str
+    items: list[HealthWorkoutRouteOut]
 
 
 class SyncBatchOut(BaseModel):
