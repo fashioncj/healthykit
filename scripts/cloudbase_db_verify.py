@@ -79,7 +79,7 @@ def main():
         first=rpc('healthbridge_ingest',{'p_batch':p,'p_hash':digest(p)})
         assert first=={'ok':True,'received':5,'duplicates':0,'deleted':0},first
         second=rpc('healthbridge_ingest',{'p_batch':p,'p_hash':digest(p)})
-        assert second['received']==0 and second['duplicates']==5,second
+        assert second['received']==5 and second['duplicates']==5,second
         q=rpc('healthbridge_read',{'p_kind':'metric','p_limit':2})
         assert len(q['items'])==2 and q['page']['has_more']
         q=rpc('healthbridge_read',{'p_kind':'metric','p_type':'oxygen_saturation','p_limit':500})

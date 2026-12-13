@@ -151,7 +151,7 @@ def main(mode):
                 r = c.post(base + '/api/apple-health/sync', headers=upload, json=old)
                 assert (
                     r.status_code == 200
-                    and r.json()['received'] == 0
+                    and r.json()['received'] == 5
                     and r.json()['duplicates'] == 5
                 ), r.text
             for typ in [m['type'] for m in p['metrics']]:

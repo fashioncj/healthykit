@@ -21,12 +21,21 @@ class Gateway:
         self.items=[{**base,'id':f'healthkit:{n:04}', 'value':.97+n*.000001} for n in range(501)]
     async def rpc(self,name,args):
         self.calls.append((name,args))
-        if name=='healthbridge_catalog':
+        def catalog():
             return {
                 'metric_types': ['oxygen_saturation'],
                 'activity_types': [],
                 'timezones': ['Asia/Shanghai'],
                 'devices': [{'device_id': 'test-phone', 'label': None}],
+            }
+        if name=='healthbridge_digest':
+            items = [HealthMetricOut.model_validate(m) for m in self.items]
+            summaries = summarize_metric_items(items)
+            return {
+                'metrics': self.items[:args['p_limit']], 'workouts': [], 'syncs': [],
+                'page': {'limit': args['p_limit'], 'offset': args['p_offset'], 'has_more': True},
+                'metric_daily_summaries': summaries, 'workout_daily_summaries': [],
+                'catalog': catalog(),
             }
         items=self.items if args['p_kind']=='metric' else []
         if args.get('p_device') and args['p_device']!='test-phone':items=[]
@@ -52,11 +61,7 @@ def test_official_digest_reuses_upstream_summaries_across_pages():
         expected=summarize_metric_items([HealthMetricOut.model_validate(m) for m in storage.items])
         assert data['metric_daily_summaries']==[m.model_dump(mode='json') for m in expected]
         assert data['metric_daily_summaries'][0]['sample_count']==501
-        assert any(
-            a.get('p_offset') == 500
-            for n, a in storage.calls
-            if n == 'healthbridge_read_official'
-        )
+        assert [name for name, args in storage.calls] == ['healthbridge_digest']
 
 
 def test_official_read_routes_preserve_read_only_token_and_device_filter():

@@ -57,3 +57,11 @@ private/mcp-venv/bin/python -m pytest -q cloudrun/health-sync-api
 sh scripts/verify_swift.sh
 python3 scripts/tiger_style_check.py
 ```
+
+## 2026-12-13 PR #15 同步
+
+自有 main 合入 proposal/cloudbase-mcp 的 f0d62e4，保留已执行的历史迁移和本地 Swift 发布测试。上游合入后继续按 Git 历史同步。若上游 squash 合并，按函数定义和迁移版本核对，禁止重放已登记的迁移。
+
+先按文件名顺序应用 20261212000000 和 20261213000000 两条迁移，再更新容器。两种后端的 received 都统计本批提交的指标与运动总数，duplicates 是其中已有或被墓碑拦截的数量。旧批次重试不会覆盖后续修正。已丢失的历史修正需要客户端以新 export_id 重新上传。
+
+CloudBase 的每日汇总与明细在同一条 SQL 语句的快照中生成。上游修改汇总规则时，同步核对 healthbridge_digest 与 backend/repository.py。数据库集成测试使用临时 PostgreSQL 集群，见 cloudrun/health-sync-api/README.md。

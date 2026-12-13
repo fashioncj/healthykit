@@ -216,7 +216,7 @@ def test_retry_preserves_cloudbase_duplicate_ack(setup):
     payload = sample()
     url = '/api/apple-health/sync'
     assert client.post(url, headers=U, json=payload).status_code == 200
-    ack = {'ok': True, 'received': 0, 'duplicates': 1, 'deleted': 0}
+    ack = {'ok': True, 'received': 1, 'duplicates': 1, 'deleted': 0}
 
     async def replay(name, args):
         assert (name, args) == storage.calls[0]

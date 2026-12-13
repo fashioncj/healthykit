@@ -253,8 +253,7 @@ def create_app_register_upload_routes(app: FastAPI, dependencies: AppDependencie
             self_hosted=auth.self_hosted,
         )
         assert result.ok
-        # CloudBase counts only new rows as received. SQL counts all submitted rows.
-        assert 0 <= result.duplicates <= len(payload.metrics) + len(payload.workouts)
+        assert result.duplicates <= result.received
         return result
 
     @app.post("/api/apple-health/routes", response_model=WorkoutRouteUploadResult)
@@ -477,9 +476,13 @@ def agent_health_data_response(
     assert limit >= PAGE_LIMIT_MIN
     assert offset >= PAGE_OFFSET_MIN
 
+    if repository is not sql_repository:
+        return repository.health_data(
+            workspace_id, metric_type, from_at, to, limit, offset, AGENT_SCHEMA_VERSION
+        )
+
     metrics, workouts, syncs = agent_health_data_pages(
         db,
-        repository=repository,
         workspace_id=workspace_id,
         metric_type=metric_type,
         from_at=from_at,
@@ -487,14 +490,14 @@ def agent_health_data_response(
         limit=limit,
         offset=offset,
     )
-    metric_summary_items = repository.list_metric_summary_items(
+    metric_summary_items = sql_repository.list_metric_summary_items(
         db,
         workspace_id=workspace_id,
         metric_type=metric_type,
         start_at=from_at,
         end_at=to,
     )
-    workout_summary_items = repository.list_workout_summary_items(
+    workout_summary_items = sql_repository.list_workout_summary_items(
         db,
         workspace_id=workspace_id,
         start_at=from_at,
@@ -519,7 +522,6 @@ def agent_health_data_response(
 def agent_health_data_pages(
     db: Session,
     *,
-    repository: Any = sql_repository,
     workspace_id: str,
     metric_type: str | None,
     from_at: datetime | None,
@@ -528,7 +530,7 @@ def agent_health_data_pages(
     offset: int,
 ) -> tuple[MetricListResponse, WorkoutListResponse, SyncBatchListResponse]:
     """Read the same page window of metrics, workouts and sync batches."""
-    metrics = repository.list_metrics(
+    metrics = sql_repository.list_metrics(
         db,
         workspace_id=workspace_id,
         metric_type=metric_type,
@@ -537,7 +539,7 @@ def agent_health_data_pages(
         limit=limit,
         offset=offset,
     )
-    workouts = repository.list_workouts(
+    workouts = sql_repository.list_workouts(
         db,
         workspace_id=workspace_id,
         start_at=from_at,
@@ -545,7 +547,7 @@ def agent_health_data_pages(
         limit=limit,
         offset=offset,
     )
-    syncs = repository.list_sync_batches(
+    syncs = sql_repository.list_sync_batches(
         db,
         workspace_id=workspace_id,
         start_at=from_at,
