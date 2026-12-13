@@ -56,7 +56,8 @@ def ingest(conn, batch):
 
 
 def digest(conn, offset=0):
-    return conn.execute("SELECT healthbridge_digest(NULL,NULL,NULL,500,%s)", (offset,)).fetchone()[0]
+    query = "SELECT healthbridge_digest(NULL,NULL,NULL,500,%s)"
+    return conn.execute(query, (offset,)).fetchone()[0]
 
 
 def test_corrections_replay_and_scoped_delete(database):
@@ -74,7 +75,8 @@ def test_corrections_replay_and_scoped_delete(database):
     batch["workouts"] = [workout]
     assert ingest(conn, batch)["duplicates"] == 0
     changed = dict(batch, export_id=str(uuid4()), timezone="UTC",
-                   metrics=[dict(metric, value=5000, metadata={"aggregation": "daily_sum", "v": 2})],
+                   metrics=[dict(metric, value=5000,
+                                 metadata={"aggregation": "daily_sum", "v": 2})],
                    workouts=[dict(workout, activity_type="run", duration_seconds=120,
                                   end_at="2026-10-18T01:02:00Z", metadata={"corrected": True})])
     ack = dict(ok=True, received=2, duplicates=2, deleted=0)
@@ -96,7 +98,8 @@ def test_corrections_replay_and_scoped_delete(database):
     ingest(conn, dict(batch, export_id=str(uuid4()), metrics=[raw], workouts=[]))
     assert digest(conn)["metric_daily_summaries"][0]["total_value"] == 6000
     deletion = dict(batch, export_id=str(uuid4()), metrics=[], workouts=[],
-                    deletions=[dict(kind="metric", id=metric["id"]), dict(kind="workout", id="run")])
+                    deletions=[dict(kind="metric", id=metric["id"]),
+                               dict(kind="workout", id="run")])
     assert ingest(conn, deletion)["deleted"] == 2
     assert ingest(conn, deletion)["deleted"] == 0
     assert ingest(conn, dict(batch, export_id=str(uuid4())))["duplicates"] == 2
@@ -113,7 +116,8 @@ def test_digest_snapshot_during_write(database):
     ingest(conn, batch)
     first, last = digest(conn), digest(conn, 500)
     assert first["page"]["has_more"] and not last["page"]["has_more"]
-    assert [m["id"] for m in first["metrics"] + last["metrics"]] == [m["id"] for m in batch["metrics"]]
+    rows = first["metrics"] + last["metrics"]
+    assert [m["id"] for m in rows] == [m["id"] for m in batch["metrics"]]
     assert first["metric_daily_summaries"] == last["metric_daily_summaries"]
 
     # Hold a statement after snapshot acquisition until a second connection commits.
@@ -131,7 +135,8 @@ def test_digest_snapshot_during_write(database):
                 time.sleep(.01)
             else:
                 pytest.fail("snapshot barrier was not reached")
-            ingest(conn, dict(batch, export_id=str(uuid4()), metrics=[dict(item, id="a", value=10)]))
+            new_item = dict(item, id="a", value=10)
+            ingest(conn, dict(batch, export_id=str(uuid4()), metrics=[new_item]))
         finally:
             conn.execute("SELECT pg_advisory_unlock(42)")
         during = pending.result().fetchone()[0]

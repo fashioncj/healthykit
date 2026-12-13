@@ -69,5 +69,6 @@ class Batch(BaseModel):
     def valid(self):
         try: ZoneInfo(self.timezone)
         except (ValueError,ZoneInfoNotFoundError): raise ValueError('Unknown timezone')
-        if len(self.metrics)+len(self.workouts)+len(self.deletions)>1000: raise ValueError('Batch too large')
+        if len(self.metrics)+len(self.workouts)+len(self.deletions)>1000:
+            raise ValueError('Batch too large')
         return self

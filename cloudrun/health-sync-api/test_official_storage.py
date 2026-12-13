@@ -29,7 +29,8 @@ class Gateway:
                 'devices': [{'device_id': 'test-phone', 'label': None}],
             }
         if name=='healthbridge_digest':
-            summaries = summarize_metric_items([HealthMetricOut.model_validate(m) for m in self.items])
+            items = [HealthMetricOut.model_validate(m) for m in self.items]
+            summaries = summarize_metric_items(items)
             return {
                 'metrics': self.items[:args['p_limit']], 'workouts': [], 'syncs': [],
                 'page': {'limit': args['p_limit'], 'offset': args['p_offset'], 'has_more': True},
