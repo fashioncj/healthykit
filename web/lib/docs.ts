@@ -1,5 +1,5 @@
 import { assert, AssertionError } from "./assert";
-import { absoluteUrl } from "./site";
+import { absoluteUrl, APP_STORE_URL, GITHUB_URL } from "./site";
 
 // The setup guides are written once here and rendered twice: as HTML pages under /docs and as
 // Markdown under /docs/{slug}/index.md for AI assistants. Keeping one source means the two
@@ -8,6 +8,9 @@ import { absoluteUrl } from "./site";
 export type DocBlock =
   | { kind: "paragraph"; text: string }
   | { kind: "list"; items: string[] }
+  | { kind: "steps"; items: string[] }
+  | { kind: "callout"; tone: "note" | "warning"; title: string; text: string }
+  | { kind: "table"; headers: [string, string]; rows: [string, string][] }
   | { kind: "code"; language: string; text: string }
   | { kind: "link"; label: string; href: string };
 
@@ -46,24 +49,70 @@ export const guides: Guide[] = [
           {
             kind: "paragraph",
             text:
-              "HealthSync reads Apple Health on your iPhone after you grant permission. You can " +
-              "use the app's hosted HealthSync storage or run the open source FastAPI backend " +
-              "with Postgres. A managed Postgres database alone is not a sync endpoint: you " +
-              "still need to run the API."
+              "Install HealthSync on an iPhone running iOS 17 or later. Tap Continue to open " +
+              "the destination picker, then follow the hosted or self-hosted path below."
           },
           {
-            kind: "list",
+            kind: "callout",
+            tone: "note",
+            title: "Confirm a destination before connecting Apple Health",
+            text: "Neither destination is selected on a fresh install."
+          },
+          {
+            kind: "link",
+            label: "Download HealthSync",
+            href: APP_STORE_URL
+          }
+        ]
+      },
+      {
+        id: "hosted-storage",
+        title: "Hosted storage: no server setup",
+        blocks: [
+          {
+            kind: "steps",
             items: [
-              "Hosted HealthSync storage: the app provisions a private workspace. No server " +
-                "setup is needed.",
-              "Your own backend: you operate the API, database, HTTPS, backups, and updates. " +
-                "Xcode is not required to run the server."
+              "Select Hosted HealthSync storage and tap Create Hosted Storage to create " +
+                "your private workspace.",
+              "When the app says hosted storage is ready, tap Continue."
             ]
+          },
+          {
+            kind: "link",
+            label: "Next: connect Apple Health and verify your first sync",
+            href: "/docs/getting-started#connect"
+          }
+        ]
+      },
+      {
+        id: "self-hosted-storage",
+        title: "Your own backend: confirm your server",
+        blocks: [
+          {
+            kind: "paragraph",
+            text:
+              "Run the FastAPI server with Postgres or use your own compatible API. A managed " +
+              "Postgres database alone is not a sync endpoint. You operate the API, database, " +
+              "HTTPS, backups, and updates; you do not need Xcode to run the server."
           },
           {
             kind: "link",
             label: "Set up your own server",
             href: "/docs/self-hosting"
+          },
+          {
+            kind: "steps",
+            items: [
+              "Select My own backend in the destination picker.",
+              "Enter the base URL your iPhone can reach, without /api/apple-health/sync, " +
+                "and the upload token (API_TOKEN for a standard self-hosted install).",
+              "Tap Save and Test. Once the app confirms the test upload was accepted, tap Continue."
+            ]
+          },
+          {
+            kind: "link",
+            label: "Next: connect Apple Health and verify your first sync",
+            href: "/docs/getting-started#connect"
           }
         ]
       },
@@ -74,22 +123,9 @@ export const guides: Guide[] = [
           {
             kind: "paragraph",
             text:
-              "Install HealthSync on your iPhone and tap Continue. The default setup creates " +
-              "hosted storage and asks you to review Apple Health read permissions. Choose the " +
-              "categories you want to sync."
-          },
-          {
-            kind: "paragraph",
-            text:
-              "To use your own server, open Settings, choose your own backend, and enter its " +
-              "reachable base URL and auth token. Enter the base URL without " +
-              "/api/apple-health/sync; the app adds that path. For the standard self-hosted " +
-              "server, the auth token is API_TOKEN."
-          },
-          {
-            kind: "link",
-            label: "Download HealthSync",
-            href: "https://apps.apple.com/in/app/healthysync/id6776575569"
+              "On the Health Data screen, pick a preset or individual data types. Include at " +
+              "least one type you can see in Apple Health. Tap Allow Health Access and allow " +
+              "HealthSync to read the types you want to sync. The app never writes to Apple Health."
           }
         ]
       },
@@ -98,18 +134,25 @@ export const guides: Guide[] = [
         title: "3. Verify a real sync",
         blocks: [
           {
-            kind: "list",
+            kind: "steps",
             items: [
-              "Choose a category that has samples in Apple Health, then run Sync last 24 hours.",
-              "Review Sync Logs for a successful upload. If the samples are older, use " +
-                "Backfill date range.",
+              "On the dashboard, tap Keep Screen On & Sync when First Apple Health Sync is " +
+                "offered, and leave the app open. You can also run Sync Last 24 Hours for " +
+                "recent samples or Sync historical data for a specific older range.",
+              "Check Recent Activity or Sync Logs for an upload with actual records.",
               "For your own backend, fetch /api/apple-health/metrics or " +
                 "/api/apple-health/workouts with API_TOKEN. For hosted storage, use the private " +
-                "agent endpoint and read-only agent token.",
-              "An empty response can mean there are no permitted samples in the selected date " +
-                "range. A successful /health response only confirms the API is responding; a " +
-                "successful upload and fetch confirm storage works."
+                "agent endpoint and read-only agent token."
             ]
+          },
+          {
+            kind: "callout",
+            tone: "note",
+            title: "A connection test is not a real upload",
+            text:
+              "Save and Test sends no Apple Health records. A successful /health response " +
+              "only confirms the API responds. If no records appear, check the selected types, " +
+              "Apple Health read access, and date range."
           },
           {
             kind: "link",
@@ -125,15 +168,199 @@ export const guides: Guide[] = [
           {
             kind: "paragraph",
             text:
-              "In Settings, select data types and sync frequency. Background delivery is best " +
-              "effort: iOS controls when the app runs. Low Power Mode, a locked phone, " +
-              "rebooting, or force-quitting can delay sync. Manual sync and backfill are the " +
-              "reliable ways to request an update."
+              "Open Settings → Sync Controls to set background frequency or independently " +
+              "enable Sync when I open the app. Background sync is best effort: iOS controls " +
+              "when the app runs."
           },
           {
             kind: "link",
-            label: "Troubleshoot sync and server issues",
-            href: "/docs/operations#troubleshooting"
+            label: "Set up automatic sync, Shortcuts, or historical imports",
+            href: "/docs/sync"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    slug: "sync",
+    title: "Sync and Shortcuts",
+    description:
+      "Choose how sync runs, check background activity, use Shortcuts, and resume historical " +
+      "imports or export workout GPS routes.",
+    sections: [
+      {
+        id: "automatic-sync",
+        title: "Choose when sync runs",
+        blocks: [
+          {
+            kind: "paragraph",
+            text: "Open Settings → Sync Controls to manage automatic sync."
+          },
+          {
+            kind: "table",
+            headers: ["Mode", "When it runs"],
+            rows: [
+              ["Background Sync", "Choose Hourly best-effort (the fresh-install default), " +
+                "Daily best-effort, or Off. iOS decides when the app actually wakes."],
+              ["Sync when I open the app", "Turn on this separate toggle to request an " +
+                "incremental sync when the app returns to the foreground, even when " +
+                "Background Sync is Off."],
+              ["Manual sync", "Use Sync Last 24 Hours for recent samples or Sync historical " +
+                "data on the dashboard for a chosen range, without waiting for iOS scheduling."]
+            ]
+          },
+          {
+            kind: "callout",
+            tone: "note",
+            title: "Hourly is best effort",
+            text: "An hourly preference is not a guaranteed upload interval."
+          }
+        ]
+      },
+      {
+        id: "background-diagnostics",
+        title: "Check background wakes and uploads",
+        blocks: [
+          {
+            kind: "paragraph",
+            text:
+              "Open Settings → Background Wake Diagnostics. Next iOS refresh request is " +
+              "the earliest requested time, not a confirmed wake. Compare Last background " +
+              "wake with Last upload attempt and Last upload success. A wake can find no " +
+              "new data and finish without any upload."
+          },
+          {
+            kind: "paragraph",
+            text:
+              "Recent diagnostic history shows the source and outcome of recorded syncs. " +
+              "Diagnostics store timestamps and status, not health values or credentials. " +
+              "Low Power Mode, a locked iPhone, rebooting, or force-quitting can delay " +
+              "background work."
+          }
+        ]
+      },
+      {
+        id: "shortcuts",
+        title: "Sync and check status with Apple Shortcuts",
+        blocks: [
+          {
+            kind: "paragraph",
+            text:
+              "In Apple's Shortcuts app, add an action from HealthSync. Confirm your " +
+              "destination, grant Apple Health read access, and finish initial import " +
+              "before using the sync actions. Unlock your iPhone first."
+          },
+          {
+            kind: "table",
+            headers: ["Action", "What it does"],
+            rows: [
+              ["Sync Now", "Opens HealthSync and runs an incremental sync."],
+              ["Sync Now in Background", "Requests the same incremental sync without opening " +
+                "HealthSync. iOS can require an unlock or skip an automation, and HealthKit " +
+                "may block reads if the phone locks. A Shortcuts trigger does not guarantee delivery."],
+              ["Get Last Sync Status", "Returns the timestamp and result of the most recent " +
+                "recorded finished sync, regardless of how it started. It does not start " +
+                "a sync or return health records, credentials, or server addresses."]
+            ]
+          }
+        ]
+      },
+      {
+        id: "daily-statistics",
+        title: "Read daily totals with Shortcuts",
+        blocks: [
+          {
+            kind: "paragraph",
+            text:
+              "Get Daily Health Statistics reads fresh steps, active energy, and resting " +
+              "energy totals from Apple Health and returns JSON. It requires existing read " +
+              "access and does not upload to your sync destination or change sync progress."
+          },
+          {
+            kind: "paragraph",
+            text:
+              "Choose the metrics and set Start Date and End Date (Exclusive) to local " +
+              "midnights. Time Zone accepts an IANA name such as America/New_York; leaving " +
+              "it blank uses the iPhone's time zone. For today, choose today's midnight " +
+              "through tomorrow's midnight. The result only covers elapsed time; empty " +
+              "results do not mean zero or prove there is no data."
+          },
+          {
+            kind: "link",
+            label: "Daily statistics JSON format",
+            href: `${GITHUB_URL}/tree/main/HealthSync#shortcuts-daily-statistics`
+          }
+        ]
+      },
+      {
+        id: "historical-sync",
+        title: "Import or resume historical data",
+        blocks: [
+          {
+            kind: "steps",
+            items: [
+              "On the dashboard, open Sync historical data and choose a date range.",
+              "Choose a data detail. Daily summaries is the default. Original blood oxygen & HRV " +
+                "sends individual readings for those two types; other quantity metrics still " +
+                "use daily summaries.",
+              "Tap Keep Screen On & Sync. If interrupted, return to Historical Sync and tap " +
+                "Resume Previous Sync under Interrupted Historical Sync."
+            ]
+          },
+          {
+            kind: "paragraph",
+            text:
+              "HealthSync uses saved progress, date range, and data detail. If resume is " +
+              "unavailable, check that the original destination and selected Health data " +
+              "types are still in use."
+          },
+          {
+            kind: "callout",
+            tone: "warning",
+            title: "Custom servers must deduplicate records",
+            text:
+              "Retries and overlapping imports can submit the same records again, even " +
+              "under a different batch export_id. Custom servers must deduplicate repeated " +
+              "record IDs within the authenticated workspace, originating device, and record " +
+              "kind. Deduplicating batches by export_id alone is not enough. HealthSync's " +
+              "included server handles this."
+          },
+          {
+            kind: "link",
+            label: "Upload API: retries and deletions",
+            href: `${GITHUB_URL}/blob/main/backend/UPLOAD_API.md#retries-and-deletions`
+          }
+        ]
+      },
+      {
+        id: "workout-gps-routes",
+        title: "Export workout GPS routes to your own backend",
+        blocks: [
+          {
+            kind: "paragraph",
+            text:
+              "GPS routes are off by default and only supported with a compatible custom " +
+              "backend. Select Workouts and turn on Include workout GPS routes in onboarding " +
+              "or Settings → Health Data. Tap Allow Health Access during onboarding or Save " +
+              "selection in Settings, and grant route read access when Apple Health asks."
+          },
+          {
+            kind: "paragraph",
+            text:
+              "Routes are available only if Apple Health has a route for the workout. HealthSync " +
+              "does not request route access or send routes to hosted storage. Ordinary workout " +
+              "sync continues if a custom server does not support route uploads."
+          },
+          {
+            kind: "callout",
+            tone: "warning",
+            title: "Routes contain precise location data",
+            text: "GPS points can reveal home and frequently visited places."
+          },
+          {
+            kind: "link",
+            label: "Upload API: workout routes",
+            href: `${GITHUB_URL}/blob/main/backend/UPLOAD_API.md#workout-routes`
           }
         ]
       }
@@ -161,8 +388,8 @@ export const guides: Guide[] = [
             kind: "code",
             language: "bash",
             text: [
-              "git clone https://github.com/megabyte0x/healthykit.git",
-              "cd healthykit",
+              `git clone ${GITHUB_URL}.git`,
+              "cd healthysync",
               "cp .env.example .env",
               "python3 -m backend.scripts.generate_token",
               "python3 -m backend.scripts.generate_token"
@@ -296,10 +523,11 @@ export const guides: Guide[] = [
           {
             kind: "list",
             items: [
-              "In HealthSync Settings, choose your own backend.",
+              "In the destination picker during onboarding, or in Settings on an existing " +
+                "install, choose My own backend.",
               "Set the backend URL to your HTTPS base URL, such as https://api.example.com, " +
-                "and the auth token to API_TOKEN.",
-              "Grant Apple Health read permissions, run Sync last 24 hours, and inspect Sync Logs.",
+              "and the auth token to API_TOKEN. Tap Save and Test.",
+              "Grant Apple Health read permissions, run Sync Last 24 Hours, and inspect Sync Logs.",
               "Repeat the metrics or workouts fetch after uploading to confirm the records " +
                 "were persisted.",
               "For same-Wi-Fi testing only, use http://<server-lan-ip>:8080 and allow iOS " +
@@ -481,9 +709,14 @@ export const guides: Guide[] = [
                 "range. Try manual sync or backfill. Background sync timing is controlled by " +
                 "iOS.",
               "Uploads retry: inspect Sync Logs and server availability. Failed batches stay " +
-                "queued on the iPhone for later retries. Replayed record IDs are deduplicated; " +
-                "repeated uploads do not imply duplicate stored records."
+                "queued on the iPhone for later retries. The included backend deduplicates " +
+                "replayed record IDs; custom implementations must do the same."
             ]
+          },
+          {
+            kind: "link",
+            label: "Check background wakes and uploads",
+            href: "/docs/sync#background-diagnostics"
           },
           {
             kind: "link",
@@ -829,6 +1062,20 @@ function guideMarkdownBlock(block: DocBlock): string {
       assert(block.items.length > 0, "a list block must have at least one item");
       return block.items.map((item) => `- ${item}`).join("\n");
     }
+    case "steps": {
+      return block.items.map((item, index) => `${index + 1}. ${item}`).join("\n");
+    }
+    case "callout": {
+      const label = block.tone === "warning" ? "Warning" : "Note";
+      return `> **${label}: ${block.title}**\n>\n> ${block.text}`;
+    }
+    case "table": {
+      return [
+        markdownTableRow(block.headers),
+        "| --- | --- |",
+        ...block.rows.map(markdownTableRow)
+      ].join("\n");
+    }
     case "code": {
       return `\`\`\`${block.language}\n${block.text}\n\`\`\``;
     }
@@ -840,6 +1087,10 @@ function guideMarkdownBlock(block: DocBlock): string {
       throw new AssertionError(`unknown doc block: ${JSON.stringify(unknown)}`);
     }
   }
+}
+
+function markdownTableRow(cells: [string, string]) {
+  return `| ${cells.map((cell) => cell.replaceAll("|", "\\|")).join(" | ")} |`;
 }
 
 // Site-relative links are made absolute because Markdown is read away from the site, while
@@ -901,12 +1152,28 @@ function validateBlock(sectionId: string, block: DocBlock) {
       assert(block.text.length > 0, `a paragraph in ${sectionId} is empty`);
       break;
     }
-    case "list": {
+    case "list":
+    case "steps": {
       assert(block.items.length > 0, `a list in ${sectionId} is empty`);
       assert(block.items.length <= listItemCountMax, `a list in ${sectionId} is too long`);
       for (const item of block.items) {
         assert(item.length > 0, `a list item in ${sectionId} is empty`);
       }
+      break;
+    }
+    case "callout": {
+      assert(block.title.length > 0, `a callout in ${sectionId} has no title`);
+      assert(block.text.length > 0, `a callout in ${sectionId} is empty`);
+      break;
+    }
+    case "table": {
+      assert(block.rows.length > 0, `a table in ${sectionId} has no rows`);
+      assert(block.rows.length <= listItemCountMax, `a table in ${sectionId} is too long`);
+      for (const row of [block.headers, ...block.rows]) {
+        assert(row.every((cell) => cell.length > 0), `a table cell in ${sectionId} is empty`);
+      }
+      assert(new Set(block.rows.map(([label]) => label)).size === block.rows.length,
+        `a table in ${sectionId} has duplicate row labels`);
       break;
     }
     case "code": {
