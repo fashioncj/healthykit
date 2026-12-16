@@ -284,15 +284,14 @@ function evaluateBillingRow(
         const active = Boolean(deadline && currentTime < deadline);
         return { status: active ? 'grace' : 'expired', entitled: active, graceEndsAt: deadline };
     }
-    if (row.billing_status === 'unpaid' && grandfatheredEnd) {
-        const active = currentTime < grandfatheredEnd;
-        return {
-            status: active ? 'grace' : 'expired',
-            entitled: active,
-            graceEndsAt: grandfatheredEnd,
-        };
+    const remainingGrace = row.grace_ends_at ?? grandfatheredEnd;
+    if (remainingGrace && currentTime < remainingGrace) {
+        return { status: 'grace', entitled: true, graceEndsAt: remainingGrace };
     }
-    return { status: row.billing_status, entitled: false, graceEndsAt: row.grace_ends_at };
+    if (row.billing_status === 'unpaid' && remainingGrace) {
+        return { status: 'expired', entitled: false, graceEndsAt: remainingGrace };
+    }
+    return { status: row.billing_status, entitled: false, graceEndsAt: remainingGrace };
 }
 
 export function evaluateEntitlement(

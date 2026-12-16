@@ -286,6 +286,43 @@ test('existing workspace gets 7-day grace from launch and blocks after day 7', a
     });
     assert.equal(graceAgent.status, 200);
 
+    // A failed checkout during the 7-day window does NOT cut short grandfathered grace.
+    const failedSub = JSON.stringify({
+        business_id: 'bus_test',
+        type: 'subscription.failed',
+        timestamp: new Date().toISOString(),
+        data: {
+            payload_type: 'Subscription',
+            subscription_id: 'sub_failed_in_grace',
+            product_id: 'pdt_test_monthly_5',
+            status: 'failed',
+            customer: { customer_id: 'cus_failed_grace' },
+            metadata: { workspace_id: ws.workspace_id, plan_slug: 'hosted_monthly' },
+        },
+    });
+    await call('/api/webhooks/dodo', {
+        method: 'POST',
+        rawBody: failedSub,
+        billingEnv: graceEnv,
+        extraHeaders: signWebhook(failedSub, 'msg_failed_in_grace'),
+        dodoStub: {
+            subscriptionRetrieveResponse: {
+                subscription_id: 'sub_failed_in_grace',
+                product_id: 'pdt_test_monthly_5',
+                status: 'failed',
+                customer: { customer_id: 'cus_failed_grace' },
+                metadata: { workspace_id: ws.workspace_id, plan_slug: 'hosted_monthly' },
+            },
+        },
+    });
+    const stillInGrace = await call('/api/hosted/billing/status', {
+        token: ws.ingest_token,
+        billingEnv: graceEnv,
+    });
+    assert.equal(stillInGrace.body.access_allowed, true);
+    assert.equal(stillInGrace.body.billing_status, 'grace');
+    assert.equal(stillInGrace.body.grace_ends_at, graceStatus.body.grace_ends_at);
+
     // Launch was 8 days ago -> 7-day grace expired.
     const expiredGraceLaunch = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString();
     const expiredEnv = enforcedEnv({ BILLING_LAUNCH_AT: expiredGraceLaunch });
