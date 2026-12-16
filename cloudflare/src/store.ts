@@ -451,6 +451,12 @@ export class Store {
         statements.push(this.upsert('workspaces', workspace, ['id']));
         if (oldAuth) {
             const oldWorkspaceId = oldAuth.workspaceId;
+            if (await this.hasAppleEntitlementsTable()) {
+                statements.push(this.statement(
+                    'UPDATE entitlements SET workspace_id=? WHERE workspace_id=?',
+                    [workspace.id, oldWorkspaceId],
+                ));
+            }
             statements.push(this.statement(
                 'UPDATE workspace_billing SET workspace_id=? WHERE workspace_id=?',
                 [workspace.id, oldWorkspaceId],
@@ -514,6 +520,15 @@ export class Store {
             billing: results[1].results[0] ?? null,
             appleEntitlement,
         };
+    }
+
+    private async hasAppleEntitlementsTable(): Promise<boolean> {
+        const rows = await this.batch([
+            this.statement(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='entitlements'",
+            ),
+        ]);
+        return rows[0].results.length > 0;
     }
 
     private async appleEntitlementForWorkspace(

@@ -875,4 +875,20 @@ test('preserves /api/app/config, /api/hosted/plan, and legacy Apple entitlements
         billingEnv: env,
     });
     assert.equal(ingest.status, 200);
+
+    // Resetting the workspace preserves the legacy Apple entitlement.
+    const resetApple = await call('/api/hosted/workspaces/reset', {
+        token: ws.ingest_token,
+        body: { label: 'Reset Apple' },
+        billingEnv: env,
+    });
+    assert.equal(resetApple.status, 200);
+    const planAfterReset = await call('/api/hosted/plan', {
+        token: resetApple.body.ingest_token,
+        billingEnv: env,
+    });
+    assert.equal(planAfterReset.status, 200);
+    assert.equal(planAfterReset.body.state, 'plus');
+    assert.equal(planAfterReset.body.billing_provider, 'apple');
+    assert.equal(planAfterReset.body.access_allowed, true);
 });
