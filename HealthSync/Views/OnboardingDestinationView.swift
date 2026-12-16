@@ -268,7 +268,11 @@ struct OnboardingDestinationView: View {
         }
         guard ready else { return }
 
-        if let billing = await appState.refreshHostedBillingStatus(), !billing.accessAllowed {
+        guard let billing = await appState.refreshHostedBillingStatus() else {
+            appState.lastError = "Could not verify hosted storage billing status. Try again."
+            return
+        }
+        if !billing.accessAllowed {
             if let checkoutURL = await appState.startHostedBillingCheckout(
                 plan: selectedHostedPlan
             ) {
