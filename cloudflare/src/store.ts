@@ -80,6 +80,14 @@ const invalidTokenMessage = 'Invalid bearer token';
 const summaryCapacityMessage = 'Summary capacity exceeded; narrow the requested range';
 const summaryScanCapacityMessage = 'Summary scan capacity exceeded; narrow the requested range';
 
+function withinIngestWindow(row: Row, start: string): boolean {
+    try {
+        return timestamp(row.start_at) >= start;
+    } catch {
+        return true;
+    }
+}
+
 // A timestamp has a date, a time, up to six fraction digits and an explicit offset.
 const timestampPattern =
     /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?(Z|[+-]\d{2}:\d{2})$/;
@@ -391,9 +399,28 @@ export class Store {
     readonly collation = new SourceCollation();
     readonly dates = new LocalDates();
     readonly stats = storeStatsEmpty();
+    firstSyncToday = false;
     private started = Date.now();
+    private writable = false;
+    private shard = 'DB';
 
     constructor(private db: D1Database) { }
+
+    get binding() {
+        return this.shard;
+    }
+
+    use(db: D1Database, binding: string, writable: boolean) {
+        this.db = db;
+        this.shard = binding;
+        this.writable = writable;
+    }
+
+    requireWritable() {
+        if (!this.writable) {
+            throw new HttpError(503, 'Workspace storage is temporarily read-only; retry later');
+        }
+    }
 
     statement(sql: string, values: unknown[] = []): D1PreparedStatement {
         // Callers chunk their values, so exceeding the D1 binding limit is a programmer error.
@@ -409,21 +436,23 @@ export class Store {
         await this.batch([this.statement('SELECT 1 FROM workspaces LIMIT 1')]);
     }
 
-    async authenticate(hash: string, kind: Kind): Promise<Auth> {
+    async authenticate(hash: string, kind: Kind, workspaceId: string): Promise<Auth> {
         assert(hash.length > 0, 'A token hash is never empty');
         const rows = await this.batch([this.statement(
             'SELECT workspace_id FROM access_tokens WHERE token_hash=? AND kind=? AND ' +
-            'revoked_at IS NULL',
-            [hash, kind],
+            'workspace_id=? AND revoked_at IS NULL',
+            [hash, kind, workspaceId],
         )]);
         if (!rows[0].results.length) {
             throw new HttpError(403, invalidTokenMessage);
         }
-        const auth = { hash, kind, workspaceId: rows[0].results[0].workspace_id };
-        await this.mutate(auth, [this.statement(
-            'UPDATE access_tokens SET last_used_at=? WHERE token_hash=?',
-            [now(), hash],
-        )]);
+        const auth = { hash, kind, workspaceId };
+        if (this.writable) {
+            await this.mutate(auth, [this.statement(
+                'UPDATE access_tokens SET last_used_at=? WHERE token_hash=?',
+                [now(), hash],
+            )]);
+        }
         assert(auth.kind === kind, 'Authentication keeps the requested token kind');
         return auth;
     }
@@ -440,53 +469,20 @@ export class Store {
         }
     }
 
-    async provision(
-        workspace: Row,
-        tokens: Row[],
-        oldAuth?: Auth,
-        options?: { initialBilling?: Row | null; preservedGraceEndsAt?: string | null },
-    ) {
+    async createdAt(auth: Auth): Promise<string> {
+        const [row] = await this.read(auth, 'SELECT created_at FROM workspaces WHERE id=?',
+            [auth.workspaceId]);
+        return row.created_at;
+    }
+
+    async provision(workspace: Row, tokens: Row[], oldAuth?: Auth) {
         assert(tokens.length > 0, 'A workspace is provisioned with tokens');
         const statements = [];
-        statements.push(this.upsert('workspaces', workspace, ['id']));
         if (oldAuth) {
-            const oldWorkspaceId = oldAuth.workspaceId;
-            if (await this.hasAppleEntitlementsTable()) {
-                statements.push(this.statement(
-                    'UPDATE entitlements SET workspace_id=? WHERE workspace_id=?',
-                    [workspace.id, oldWorkspaceId],
-                ));
-            }
-            statements.push(this.statement(
-                'UPDATE workspace_billing SET workspace_id=? WHERE workspace_id=?',
-                [workspace.id, oldWorkspaceId],
-            ));
-            statements.push(this.statement(
-                'UPDATE billing_checkout_sessions SET workspace_id=? WHERE workspace_id=?',
-                [workspace.id, oldWorkspaceId],
-            ));
-            if (options?.preservedGraceEndsAt) {
-                statements.push(this.statement(
-                    'INSERT INTO workspace_billing ' +
-                    '(workspace_id,billing_status,plan_slug,dodo_customer_id,' +
-                    'dodo_subscription_id,dodo_product_id,grace_ends_at,' +
-                    'current_period_end,cancel_at_period_end,updated_at) ' +
-                    "SELECT ?,'grace',NULL,NULL,NULL,NULL,?,NULL,0,? " +
-                    'WHERE NOT EXISTS (SELECT 1 FROM workspace_billing WHERE workspace_id=?)',
-                    [
-                        workspace.id,
-                        options.preservedGraceEndsAt,
-                        workspace.created_at,
-                        workspace.id,
-                    ],
-                ));
-            }
-            statements.push(this.statement('DELETE FROM workspaces WHERE id=?', [oldWorkspaceId]));
-        } else if (options?.initialBilling) {
-            statements.push(
-                this.upsert('workspace_billing', options.initialBilling, ['workspace_id']),
-            );
+            const workspaceId = oldAuth.workspaceId;
+            statements.push(this.statement('DELETE FROM workspaces WHERE id=?', [workspaceId]));
         }
+        statements.push(this.upsert('workspaces', workspace, ['id']));
         for (const token of tokens) {
             statements.push(this.upsert('access_tokens', token, ['id']));
         }
@@ -494,235 +490,6 @@ export class Store {
             await this.mutate(oldAuth, statements);
         } else {
             await this.batch(statements);
-        }
-    }
-
-    async workspaceBillingContext(workspaceId: string): Promise<{
-        createdAt: string;
-        billing: Row | null;
-        appleEntitlement: { active: boolean; expiresAt: string | null } | null;
-    }> {
-        const results = await this.batch([
-            this.statement('SELECT created_at FROM workspaces WHERE id=?', [workspaceId]),
-            this.statement(
-                'SELECT workspace_id,billing_status,plan_slug,dodo_customer_id,' +
-                'dodo_subscription_id,dodo_product_id,grace_ends_at,current_period_end,' +
-                'cancel_at_period_end,updated_at FROM workspace_billing WHERE workspace_id=?',
-                [workspaceId],
-            ),
-        ]);
-        if (!results[0].results.length) {
-            throw new HttpError(403, invalidTokenMessage);
-        }
-        const appleEntitlement = await this.appleEntitlementForWorkspace(workspaceId);
-        return {
-            createdAt: results[0].results[0].created_at as string,
-            billing: results[1].results[0] ?? null,
-            appleEntitlement,
-        };
-    }
-
-    private async hasAppleEntitlementsTable(): Promise<boolean> {
-        const rows = await this.batch([
-            this.statement(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='entitlements'",
-            ),
-        ]);
-        return rows[0].results.length > 0;
-    }
-
-    private async appleEntitlementForWorkspace(
-        workspaceId: string,
-    ): Promise<{ active: boolean; expiresAt: string | null } | null> {
-        try {
-            const current = now();
-            const rows = await this.batch([
-                this.statement(
-                    'SELECT expires_at FROM entitlements ' +
-                    'WHERE workspace_id=? AND revoked_at IS NULL ' +
-                    'AND (expires_at IS NULL OR expires_at>?) ' +
-                    'ORDER BY expires_at IS NULL DESC, expires_at DESC LIMIT 1',
-                    [workspaceId, current],
-                ),
-            ]);
-            if (!rows[0].results.length) {
-                return null;
-            }
-            const expiresAt = rows[0].results[0].expires_at as string | null;
-            return { active: true, expiresAt };
-        } catch {
-            // Fresh dev databases without legacy 0005_paywall.sql have no entitlements table.
-            return null;
-        }
-    }
-
-    async saveCheckoutSession(auth: Auth, session: Row) {
-        assert(session.workspace_id === auth.workspaceId, 'Checkout session belongs to workspace');
-        await this.mutate(auth, [
-            this.upsert('billing_checkout_sessions', session, ['session_id']),
-        ]);
-    }
-
-    async checkoutSessionForWorkspace(
-        workspaceId: string,
-        sessionId: string,
-    ): Promise<Row | null> {
-        const results = await this.batch([
-            this.statement(
-                'SELECT session_id,workspace_id,plan_slug,product_id,' +
-                'status,created_at,updated_at ' +
-                'FROM billing_checkout_sessions WHERE session_id=? AND workspace_id=?',
-                [sessionId, workspaceId],
-            ),
-        ]);
-        return results[0].results[0] ?? null;
-    }
-
-    async latestCheckoutSessionForWorkspace(workspaceId: string): Promise<Row | null> {
-        const results = await this.batch([
-            this.statement(
-                'SELECT session_id,workspace_id,plan_slug,product_id,' +
-                'status,created_at,updated_at ' +
-                'FROM billing_checkout_sessions WHERE workspace_id=? ' +
-                'ORDER BY created_at DESC LIMIT 1',
-                [workspaceId],
-            ),
-        ]);
-        return results[0].results[0] ?? null;
-    }
-
-    async updateCheckoutSessionStatus(
-        auth: Auth,
-        sessionId: string,
-        status: string,
-        updatedAt: string,
-    ) {
-        await this.mutate(auth, [
-            this.statement(
-                'UPDATE billing_checkout_sessions SET status=?,updated_at=? ' +
-                'WHERE session_id=? AND workspace_id=?',
-                [status, updatedAt, sessionId, auth.workspaceId],
-            ),
-        ]);
-    }
-
-    async resolveWebhookWorkspaceId(
-        metadataWorkspaceId: string | null,
-        subscriptionId: string | null,
-        customerId: string | null,
-    ): Promise<string | null> {
-        if (metadataWorkspaceId) {
-            const existing = await this.batch([
-                this.statement('SELECT id FROM workspaces WHERE id=?', [metadataWorkspaceId]),
-                this.statement(
-                    'SELECT workspace_id FROM billing_checkout_sessions ' +
-                    'WHERE original_workspace_id=? ORDER BY created_at DESC LIMIT 1',
-                    [metadataWorkspaceId],
-                ),
-            ]);
-            if (existing[0].results.length) {
-                return metadataWorkspaceId;
-            }
-            if (existing[1].results.length) {
-                return existing[1].results[0].workspace_id as string;
-            }
-        }
-        if (subscriptionId) {
-            const bySub = await this.batch([
-                this.statement(
-                    'SELECT workspace_id FROM workspace_billing WHERE dodo_subscription_id=?',
-                    [subscriptionId],
-                ),
-            ]);
-            if (bySub[0].results.length) {
-                return bySub[0].results[0].workspace_id as string;
-            }
-        }
-        if (customerId) {
-            const byCust = await this.batch([
-                this.statement(
-                    'SELECT workspace_id FROM workspace_billing WHERE dodo_customer_id=? ' +
-                    'ORDER BY updated_at DESC LIMIT 1',
-                    [customerId],
-                ),
-            ]);
-            if (byCust[0].results.length) {
-                return byCust[0].results[0].workspace_id as string;
-            }
-        }
-        return null;
-    }
-
-    async applyWebhookBillingEvent(input: {
-        webhookId: string;
-        eventType: string;
-        subscriptionId: string | null;
-        workspaceId: string | null;
-        billingRow: Row | null;
-        receivedAt: string;
-    }): Promise<{ duplicate: boolean }> {
-        const statements: D1PreparedStatement[] = [
-            this.statement(
-                'INSERT INTO billing_webhook_events ' +
-                '(webhook_id,event_type,subscription_id,workspace_id,received_at) ' +
-                'VALUES (?,?,?,?,?)',
-                [
-                    input.webhookId,
-                    input.eventType,
-                    input.subscriptionId,
-                    input.workspaceId,
-                    input.receivedAt,
-                ],
-            ),
-        ];
-        if (input.billingRow) {
-            statements.push(this.statement(
-                'INSERT INTO workspace_billing ' +
-                '(workspace_id,billing_status,plan_slug,dodo_customer_id,dodo_subscription_id,' +
-                'dodo_product_id,grace_ends_at,current_period_end,cancel_at_period_end,' +
-                'updated_at) VALUES (?,?,?,?,?,?,?,?,?,?) ' +
-                'ON CONFLICT(workspace_id) DO UPDATE SET ' +
-                'billing_status=excluded.billing_status,' +
-                'plan_slug=COALESCE(excluded.plan_slug,workspace_billing.plan_slug),' +
-                'dodo_customer_id=COALESCE(' +
-                'excluded.dodo_customer_id,workspace_billing.dodo_customer_id),' +
-                'dodo_subscription_id=COALESCE(' +
-                'excluded.dodo_subscription_id,workspace_billing.dodo_subscription_id),' +
-                'dodo_product_id=COALESCE(' +
-                'excluded.dodo_product_id,workspace_billing.dodo_product_id),' +
-                'grace_ends_at=COALESCE(' +
-                'workspace_billing.grace_ends_at,excluded.grace_ends_at),' +
-                'current_period_end=COALESCE(' +
-                'excluded.current_period_end,workspace_billing.current_period_end),' +
-                'cancel_at_period_end=excluded.cancel_at_period_end,' +
-                'updated_at=excluded.updated_at ' +
-                'WHERE workspace_billing.dodo_subscription_id IS NULL ' +
-                'OR workspace_billing.dodo_subscription_id=excluded.dodo_subscription_id ' +
-                "OR excluded.billing_status IN ('active','past_due') " +
-                "OR workspace_billing.billing_status NOT IN ('active','past_due')",
-                [
-                    input.billingRow.workspace_id,
-                    input.billingRow.billing_status,
-                    input.billingRow.plan_slug,
-                    input.billingRow.dodo_customer_id,
-                    input.billingRow.dodo_subscription_id,
-                    input.billingRow.dodo_product_id,
-                    input.billingRow.grace_ends_at,
-                    input.billingRow.current_period_end,
-                    input.billingRow.cancel_at_period_end,
-                    input.billingRow.updated_at,
-                ],
-            ));
-        }
-        try {
-            await this.batch(statements);
-            return { duplicate: false };
-        } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
-            if (message.includes('UNIQUE constraint failed: billing_webhook_events.webhook_id')) {
-                return { duplicate: true };
-            }
-            throw error;
         }
     }
 
@@ -739,22 +506,31 @@ export class Store {
         ]);
     }
 
-    async ingest(auth: Auth, payload: Row, appVersion: string | null) {
+    async ingest(auth: Auth, payload: Row, appVersion: string | null, windowStart?: string) {
+        this.requireWritable();
         const scope: IngestScope = {
             workspace_id: auth.workspaceId,
             device_id: required(payload.device_id, 'device_id'),
             export_id: required(payload.export_id, 'export_id'),
             at: now(),
         };
-        const metrics: Row[] = Array.isArray(payload.metrics) ? payload.metrics : [];
-        const workouts: Row[] = Array.isArray(payload.workouts) ? payload.workouts : [];
+        const allMetrics: Row[] = Array.isArray(payload.metrics) ? payload.metrics : [];
+        const allWorkouts: Row[] = Array.isArray(payload.workouts) ? payload.workouts : [];
+        const metrics = windowStart
+            ? allMetrics.filter(row => withinIngestWindow(row, windowStart)) : allMetrics;
+        const workouts = windowStart
+            ? allWorkouts.filter(row => withinIngestWindow(row, windowStart)) : allWorkouts;
         const deletions = ingestDeletions(payload);
         const itemsCount = metrics.length + workouts.length + deletions.length;
         if (itemsCount > capacity.requestItems) {
             throw new HttpError(413, 'Too many records');
         }
         const plan: IngestPlan = {
-            statements: this.ingestDeviceStatements(scope, appVersion),
+            statements: [
+                this.statement('SELECT last_seen_at FROM devices WHERE device_id=?',
+                    [scope.device_id]),
+                ...this.ingestDeviceStatements(scope, appVersion),
+            ],
             deletedIndexes: [],
             duplicateIndexes: [],
         };
@@ -762,6 +538,8 @@ export class Store {
             this.ingestRecords(plan, payload, scope, { metrics, workouts, deletions });
         }
         const results = await this.mutate(auth, plan.statements);
+        const previous = results[0].results[0]?.last_seen_at;
+        this.firstSyncToday = !previous || previous < scope.at.slice(0, 10);
         let duplicates = 0;
         for (const index of plan.duplicateIndexes) {
             duplicates += Number(results[index].results[0].n);
@@ -777,6 +555,10 @@ export class Store {
             deleted,
             workspace_id: scope.workspace_id,
             export_id: scope.export_id,
+            ...(windowStart ? {
+                skipped_outside_window: allMetrics.length + allWorkouts.length
+                    - metrics.length - workouts.length,
+            } : {}),
         };
     }
 
@@ -823,10 +605,10 @@ export class Store {
             this.filter('health_metrics', auth, url),
             this.filter('health_workouts', auth, url),
         ];
-        const revision = await this.summaryRevision(auth, true);
+        const revision = this.writable ? await this.summaryRevision(auth, true) : null;
         // The database-generated revision separates databases and invalidates every
         // isolate's cache, including writes from old Worker versions and admin SQL.
-        const key = JSON.stringify([auth.workspaceId, revision, filters]);
+        const key = JSON.stringify([this.shard, auth.workspaceId, revision, filters]);
         const cached = revision ? summaryCache.get(key) : undefined;
         if (cached) {
             return this.summariesCached(cached);
@@ -882,8 +664,8 @@ export class Store {
             // A revoked token explains the failure as a 403 before any database error does.
             await this.recheck(auth);
             if (error instanceof Error) {
-                if (error.message.includes('workspace_ingest_growth_limit')) {
-                    throw new HttpError(507, 'Workspace storage capacity exceeded');
+                if (/SQLITE_FULL|database or disk is full/i.test(error.message)) {
+                    throw new HttpError(503, 'Hosted storage shard is full; retry later');
                 }
                 if (error.message.includes('export generation is immutable')) {
                     throw new HttpError(409, 'Export ID already has a different generated_at');

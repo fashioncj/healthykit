@@ -1,473 +1,269 @@
-import DodoPayments from 'dodopayments';
-import { assert } from './assert';
-import { HttpError, now, record, timestamp, wireTimestamp, type Row } from './store';
+import type { entitlement } from './apple-billing';
+import type { DodoSubscriptionRow } from './dodo';
+import { workspacesPerSubscription } from './release';
+import { HttpError, now, type Row } from './store';
 
-export type PlanSlug = 'hosted_monthly' | 'hosted_yearly';
-export type BillingEnforcementMode = 'disabled' | 'enforce';
-export type BillingStatus =
-    | 'unpaid'
-    | 'grace'
-    | 'active'
-    | 'past_due'
-    | 'on_hold'
-    | 'paused'
-    | 'cancelled'
-    | 'expired';
+type Entitlement = ReturnType<typeof entitlement>;
 
-export type BillingEnv = {
-    DODO_PAYMENTS_API_KEY?: string;
-    DODO_PAYMENTS_WEBHOOK_KEY?: string;
-    DODO_PAYMENTS_ENVIRONMENT?: string;
-    DODO_PRODUCT_ID_MONTHLY?: string;
-    DODO_PRODUCT_ID_YEARLY?: string;
-    BILLING_ENFORCEMENT_MODE?: string;
-    BILLING_GRACE_DAYS?: string;
-    BILLING_LAUNCH_AT?: string;
-    BILLING_ALLOWED_RETURN_URLS?: string;
-    PAYWALL_STATE?: string;
-    PAYWALL_LAUNCH_AT?: string;
-    MINIMUM_APP_VERSION?: string;
-    LATEST_APP_VERSION?: string;
-    // Test-only fetch hook so Miniflare tests exercise the real Dodo SDK without external I/O.
-    __DODO_FETCH?: typeof fetch;
-};
+export class Billing {
+    constructor(private db: D1Database) {}
 
-export type WorkspaceBillingRow = {
-    workspace_id: string;
-    billing_status: BillingStatus;
-    plan_slug: PlanSlug | null;
-    dodo_customer_id: string | null;
-    dodo_subscription_id: string | null;
-    dodo_product_id: string | null;
-    grace_ends_at: string | null;
-    current_period_end: string | null;
-    cancel_at_period_end: number;
-    updated_at: string;
-};
-
-export type AppleEntitlementInfo = {
-    active: boolean;
-    expiresAt: string | null;
-};
-
-export type EntitlementDecision = {
-    workspace_id: string;
-    enforcement_mode: BillingEnforcementMode;
-    access_allowed: boolean;
-    billing_status: BillingStatus;
-    billing_provider: 'dodo' | 'apple' | 'none';
-    plan_slug: PlanSlug | null;
-    grace_ends_at: string | null;
-    current_period_end: string | null;
-    cancel_at_period_end: boolean;
-    has_customer_portal: boolean;
-    plans: typeof HOSTED_PLANS;
-};
-
-export const HOSTED_PLANS = [
-    {
-        slug: 'hosted_monthly' as const,
-        name: 'Hosted Storage Monthly',
-        price_cents: 500,
-        currency: 'USD',
-        interval: 'month' as const,
-        display_price: '$5/month',
-    },
-    {
-        slug: 'hosted_yearly' as const,
-        name: 'Hosted Storage Yearly',
-        price_cents: 1500,
-        currency: 'USD',
-        interval: 'year' as const,
-        display_price: '$15/year',
-    },
-] as const;
-
-export const webhookMaxBytes = 1024 * 1024;
-const defaultGraceDays = 7;
-const maxGraceDays = 90;
-const defaultAllowedReturnUrls = [
-    'healthysync://billing/return',
-    'https://healthysync.app/billing/return',
-];
-const subscriptionWebhookTypes = new Set([
-    'subscription.active',
-    'subscription.renewed',
-    'subscription.updated',
-    'subscription.plan_changed',
-    'subscription.past_due',
-    'subscription.on_hold',
-    'subscription.paused',
-    'subscription.unpaused',
-    'subscription.cancelled',
-    'subscription.failed',
-    'subscription.expired',
-]);
-
-export function billingEnforcementMode(env: BillingEnv): BillingEnforcementMode {
-    if (env.BILLING_ENFORCEMENT_MODE === 'enforce' || env.PAYWALL_STATE === 'enforced') {
-        return 'enforce';
+    async expiry(id: string, allowSandbox = false) {
+        const row = await this.db.prepare(
+            "SELECT CASE WHEN count(*)>count(expires_at) THEN 'lifetime' " +
+            'ELSE max(expires_at) END plus_expires_at FROM entitlements ' +
+            'WHERE workspace_id=? AND revoked_at IS NULL ' +
+            "AND (environment='Production' OR ?=1)",
+        ).bind(id, allowSandbox ? 1 : 0).first<string | null>('plus_expires_at');
+        return row;
     }
-    return 'disabled';
-}
 
-export function dodoEnvironment(env: BillingEnv): 'live_mode' | 'test_mode' {
-    return env.DODO_PAYMENTS_ENVIRONMENT === 'live_mode' ? 'live_mode' : 'test_mode';
-}
-
-export function billingGraceDays(env: BillingEnv): number {
-    const raw = (env.BILLING_GRACE_DAYS ?? '').trim();
-    if (!raw) {
-        return defaultGraceDays;
-    }
-    const parsed = Number.parseInt(raw, 10);
-    if (!Number.isFinite(parsed) || parsed < 1) {
-        return defaultGraceDays;
-    }
-    return Math.min(maxGraceDays, parsed);
-}
-
-export function billingLaunchAt(env: BillingEnv): string | null {
-    const raw = (env.BILLING_LAUNCH_AT ?? env.PAYWALL_LAUNCH_AT ?? '').trim();
-    if (!raw) {
-        return null;
-    }
-    try {
-        return timestamp(raw);
-    } catch {
-        return null;
-    }
-}
-
-export function addDaysToTimestamp(isoTimestamp: string, days: number): string {
-    assert(Number.isInteger(days) && days >= 0, 'Grace days must be a non-negative integer');
-    const ms = Date.parse(isoTimestamp);
-    assert(Number.isFinite(ms), 'Timestamp must parse');
-    return timestamp(new Date(ms + days * 24 * 60 * 60 * 1000).toISOString());
-}
-
-export function isPlanSlug(value: unknown): value is PlanSlug {
-    return value === 'hosted_monthly' || value === 'hosted_yearly';
-}
-
-export function productIdForPlan(env: BillingEnv, plan: PlanSlug): string {
-    const productId = (
-        plan === 'hosted_monthly' ? env.DODO_PRODUCT_ID_MONTHLY : env.DODO_PRODUCT_ID_YEARLY
-    )?.trim();
-    if (!productId) {
-        throw new HttpError(503, 'Hosted billing plan is not configured');
-    }
-    return productId;
-}
-
-export function planSlugForProductId(
-    env: BillingEnv,
-    productId: string | null | undefined,
-): PlanSlug | null {
-    if (!productId) {
-        return null;
-    }
-    const monthly = env.DODO_PRODUCT_ID_MONTHLY?.trim();
-    const yearly = env.DODO_PRODUCT_ID_YEARLY?.trim();
-    if (monthly && productId === monthly) {
-        return 'hosted_monthly';
-    }
-    if (yearly && productId === yearly) {
-        return 'hosted_yearly';
-    }
-    return null;
-}
-
-export function allowedReturnUrls(env: BillingEnv): string[] {
-    const raw = (env.BILLING_ALLOWED_RETURN_URLS ?? '').trim();
-    if (!raw) {
-        return defaultAllowedReturnUrls;
-    }
-    const list = raw
-        .split(',')
-        .map((item) => item.trim())
-        .filter((item) => item.length > 0);
-    return list.length > 0 ? list : defaultAllowedReturnUrls;
-}
-
-export function validatedReturnUrl(env: BillingEnv, candidate: unknown): string {
-    const allowed = allowedReturnUrls(env);
-    if (candidate === undefined || candidate === null || candidate === '') {
-        return allowed[0];
-    }
-    if (typeof candidate !== 'string') {
-        throw new HttpError(400, 'Invalid return_url');
-    }
-    const trimmed = candidate.trim();
-    if (!allowed.includes(trimmed)) {
-        throw new HttpError(400, 'Unsupported return_url');
-    }
-    return trimmed;
-}
-
-export function createDodoClient(
-    env: BillingEnv,
-    options: { requireApiKey?: boolean; requireWebhookKey?: boolean } = {},
-): DodoPayments {
-    const environment = dodoEnvironment(env);
-    const apiKey = (env.DODO_PAYMENTS_API_KEY ?? '').trim();
-    const webhookKey = (env.DODO_PAYMENTS_WEBHOOK_KEY ?? '').trim();
-
-    if (options.requireApiKey) {
-        if (!apiKey) {
-            throw new HttpError(503, 'Billing provider is not configured');
+    async entitle(id: string, e: Entitlement) {
+        if (e.revoked_at !== null) {
+            throw new HttpError(403, 'This purchase has been revoked');
         }
-        if (environment === 'live_mode' && apiKey.startsWith('dodo_test_')) {
-            throw new HttpError(503, 'Billing configuration mismatch');
-        }
-        if (environment === 'test_mode' && apiKey.startsWith('dodo_live_')) {
-            throw new HttpError(503, 'Billing configuration mismatch');
+        const [, check] = await this.db.batch([
+            this.db.prepare(
+                'INSERT INTO entitlements(original_transaction_id,workspace_id,product_id,' +
+                'environment,expires_at,revoked_at,signed_at,updated_at) SELECT ?,?,?,?,?,?,?,? ' +
+                'WHERE (SELECT count(*) FROM entitlements WHERE original_transaction_id=? ' +
+                'AND workspace_id<>?)<? ' +
+                'AND NOT EXISTS (SELECT 1 FROM entitlements WHERE original_transaction_id=? ' +
+                'AND workspace_id<>? AND revoked_at IS NOT NULL ' +
+                'AND (expires_at IS NULL OR ? IS NULL OR expires_at>=?)) ' +
+                'ON CONFLICT(original_transaction_id,workspace_id) DO ' +
+                'UPDATE SET product_id=excluded.product_id,environment=excluded.environment,' +
+                'expires_at=excluded.expires_at,revoked_at=excluded.revoked_at,' +
+                'signed_at=excluded.signed_at,updated_at=excluded.updated_at ' +
+                'WHERE excluded.signed_at>=entitlements.signed_at ' +
+                'AND (entitlements.expires_at IS NOT NULL ' +
+                'AND (excluded.expires_at IS NULL OR excluded.expires_at>=entitlements.expires_at))',
+            ).bind(e.original_transaction_id, id, e.product_id, e.environment, e.expires_at,
+                e.revoked_at, e.signed_at, now(), e.original_transaction_id, id,
+                workspacesPerSubscription, e.original_transaction_id, id,
+                e.expires_at, e.expires_at),
+            this.db.prepare(
+                'SELECT 1 FROM entitlements WHERE original_transaction_id=? AND workspace_id=?',
+            ).bind(e.original_transaction_id, id),
+        ]);
+        if (!check.results.length) {
+            throw new HttpError(403,
+                'This subscription cannot be attached to this workspace');
         }
     }
-    if (options.requireWebhookKey && !webhookKey) {
-        throw new HttpError(503, 'Billing webhook verification is not configured');
+
+    async renew(e: Entitlement) {
+        if (e.revoked_at !== null) {
+            // A refund of an earlier term must not revoke a newer renewed term.
+            await this.db.prepare(
+                'UPDATE entitlements SET revoked_at=?,signed_at=?,updated_at=? ' +
+                'WHERE original_transaction_id=? ' +
+                'AND (? IS NULL OR (expires_at IS NOT NULL AND ?>=expires_at))',
+            ).bind(
+                e.revoked_at, e.signed_at, now(), e.original_transaction_id,
+                e.expires_at, e.expires_at,
+            ).run();
+            return;
+        }
+        await this.db.prepare(
+            'UPDATE entitlements SET product_id=?,environment=?,expires_at=?,revoked_at=?,' +
+            'signed_at=?,updated_at=? WHERE original_transaction_id=? AND signed_at<=?',
+        ).bind(
+            e.product_id, e.environment, e.expires_at, e.revoked_at, e.signed_at, now(),
+            e.original_transaction_id, e.signed_at,
+        ).run();
     }
 
-    return new DodoPayments({
-        bearerToken: apiKey || 'webhook-verify-only',
-        webhookKey: webhookKey || undefined,
-        environment,
-        fetch: env.__DODO_FETCH,
-        maxRetries: env.__DODO_FETCH ? 0 : 2,
-    });
-}
+    async dodoSubscription(billingId: string): Promise<DodoSubscriptionRow | null> {
+        const row = await this.db.prepare(
+            'SELECT billing_id,billing_status,plan_slug,dodo_customer_id,' +
+            'dodo_subscription_id,dodo_product_id,grace_ends_at,current_period_end,' +
+            'cancel_at_period_end,updated_at FROM dodo_subscriptions WHERE billing_id=?',
+        ).bind(billingId).first<DodoSubscriptionRow>();
+        return row ?? null;
+    }
 
-export function grandfatheredGraceEnd(
-    workspaceCreatedAt: string,
-    env: BillingEnv,
-): string | null {
-    const launchAt = billingLaunchAt(env);
-    if (!launchAt) {
+    async initUnpaidDodo(billingId: string, at: string) {
+        await this.db.prepare(
+            'INSERT INTO dodo_subscriptions ' +
+            '(billing_id,billing_status,plan_slug,dodo_customer_id,dodo_subscription_id,' +
+            'dodo_product_id,grace_ends_at,current_period_end,cancel_at_period_end,updated_at) ' +
+            "VALUES (?,'unpaid',NULL,NULL,NULL,NULL,NULL,NULL,0,?) " +
+            'ON CONFLICT(billing_id) DO NOTHING',
+        ).bind(billingId, at).run();
+    }
+
+    async initGraceDodo(billingId: string, graceEndsAt: string, at: string) {
+        await this.db.prepare(
+            'INSERT INTO dodo_subscriptions ' +
+            '(billing_id,billing_status,plan_slug,dodo_customer_id,dodo_subscription_id,' +
+            'dodo_product_id,grace_ends_at,current_period_end,cancel_at_period_end,updated_at) ' +
+            "VALUES (?,'grace',NULL,NULL,NULL,NULL,?,NULL,0,?) " +
+            'ON CONFLICT(billing_id) DO NOTHING',
+        ).bind(billingId, graceEndsAt, at).run();
+    }
+
+    async saveCheckoutSession(session: {
+        session_id: string;
+        billing_id: string;
+        plan_slug: string;
+        product_id: string;
+        status: string;
+        created_at: string;
+        updated_at: string;
+    }) {
+        await this.db.prepare(
+            'INSERT INTO dodo_checkout_sessions ' +
+            '(session_id,billing_id,plan_slug,product_id,status,created_at,updated_at) ' +
+            'VALUES (?,?,?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET ' +
+            'status=excluded.status,updated_at=excluded.updated_at',
+        ).bind(
+            session.session_id,
+            session.billing_id,
+            session.plan_slug,
+            session.product_id,
+            session.status,
+            session.created_at,
+            session.updated_at,
+        ).run();
+    }
+
+    async checkoutSession(billingId: string, sessionId: string): Promise<Row | null> {
+        const row = await this.db.prepare(
+            'SELECT session_id,billing_id,plan_slug,product_id,status,created_at,updated_at ' +
+            'FROM dodo_checkout_sessions WHERE session_id=? AND billing_id=?',
+        ).bind(sessionId, billingId).first<Row>();
+        return row ?? null;
+    }
+
+    async latestCheckoutSession(billingId: string): Promise<Row | null> {
+        const row = await this.db.prepare(
+            'SELECT session_id,billing_id,plan_slug,product_id,status,created_at,updated_at ' +
+            'FROM dodo_checkout_sessions WHERE billing_id=? ORDER BY created_at DESC LIMIT 1',
+        ).bind(billingId).first<Row>();
+        return row ?? null;
+    }
+
+    async updateCheckoutSessionStatus(
+        billingId: string,
+        sessionId: string,
+        status: string,
+        updatedAt: string,
+    ) {
+        await this.db.prepare(
+            'UPDATE dodo_checkout_sessions SET status=?,updated_at=? ' +
+            'WHERE session_id=? AND billing_id=?',
+        ).bind(status, updatedAt, sessionId, billingId).run();
+    }
+
+    async resolveWebhookBillingId(
+        metadataId: string | null,
+        subscriptionId: string | null,
+        customerId: string | null,
+    ): Promise<string | null> {
+        if (metadataId) {
+            const direct = await this.db.prepare(
+                'SELECT id FROM billing_workspaces WHERE id=?',
+            ).bind(metadataId).first<{ id: string }>();
+            if (direct) {
+                return direct.id;
+            }
+            const mapped = await this.db.prepare(
+                'SELECT billing_id FROM workspace_billing WHERE workspace_id=?',
+            ).bind(metadataId).first<{ billing_id: string }>();
+            if (mapped) {
+                return mapped.billing_id;
+            }
+        }
+        if (subscriptionId) {
+            const bySub = await this.db.prepare(
+                'SELECT billing_id FROM dodo_subscriptions WHERE dodo_subscription_id=?',
+            ).bind(subscriptionId).first<{ billing_id: string }>();
+            if (bySub) {
+                return bySub.billing_id;
+            }
+        }
+        if (customerId) {
+            const byCust = await this.db.prepare(
+                'SELECT billing_id FROM dodo_subscriptions WHERE dodo_customer_id=? ' +
+                'ORDER BY updated_at DESC LIMIT 1',
+            ).bind(customerId).first<{ billing_id: string }>();
+            if (byCust) {
+                return byCust.billing_id;
+            }
+        }
         return null;
     }
-    if (workspaceCreatedAt < launchAt) {
-        return addDaysToTimestamp(launchAt, billingGraceDays(env));
-    }
-    return null;
-}
 
-type EvaluatedRow = {
-    status: BillingStatus;
-    entitled: boolean;
-    graceEndsAt: string | null;
-};
-
-function evaluateBillingRow(
-    row: WorkspaceBillingRow,
-    grandfatheredEnd: string | null,
-    currentTime: string,
-): EvaluatedRow {
-    const cancelAtPeriodEnd = row.cancel_at_period_end === 1;
-    const periodEnd = row.current_period_end;
-    if (row.billing_status === 'active') {
-        const ended = cancelAtPeriodEnd && periodEnd && currentTime >= periodEnd;
-        return {
-            status: ended ? 'expired' : 'active',
-            entitled: !ended,
-            graceEndsAt: row.grace_ends_at,
-        };
-    }
-    if (row.billing_status === 'past_due') {
-        return { status: 'past_due', entitled: true, graceEndsAt: row.grace_ends_at };
-    }
-    if (row.billing_status === 'cancelled') {
-        const withinPaid = Boolean(cancelAtPeriodEnd && periodEnd && currentTime < periodEnd);
-        return { status: 'cancelled', entitled: withinPaid, graceEndsAt: row.grace_ends_at };
-    }
-    if (row.billing_status === 'grace') {
-        const deadline = row.grace_ends_at ?? grandfatheredEnd;
-        const active = Boolean(deadline && currentTime < deadline);
-        return { status: active ? 'grace' : 'expired', entitled: active, graceEndsAt: deadline };
-    }
-    const remainingGrace = row.grace_ends_at ?? grandfatheredEnd;
-    if (remainingGrace && currentTime < remainingGrace) {
-        return { status: 'grace', entitled: true, graceEndsAt: remainingGrace };
-    }
-    if (row.billing_status === 'unpaid' && remainingGrace) {
-        return { status: 'expired', entitled: false, graceEndsAt: remainingGrace };
-    }
-    return { status: row.billing_status, entitled: false, graceEndsAt: remainingGrace };
-}
-
-export function evaluateEntitlement(
-    workspaceId: string,
-    workspaceCreatedAt: string,
-    billingRow: WorkspaceBillingRow | null,
-    env: BillingEnv,
-    appleEntitlement: AppleEntitlementInfo | null = null,
-    currentTime: string = now(),
-): EntitlementDecision {
-    const mode = billingEnforcementMode(env);
-    const grandfatheredEnd = grandfatheredGraceEnd(workspaceCreatedAt, env);
-
-    // Honor an active legacy Apple IAP entitlement from 0005_paywall.sql so existing subscribers
-    // are never locked out alongside Dodo Payments.
-    if (appleEntitlement?.active && billingRow?.billing_status !== 'active') {
-        return {
-            workspace_id: workspaceId,
-            enforcement_mode: mode,
-            access_allowed: true,
-            billing_status: 'active',
-            billing_provider: 'apple',
-            plan_slug: billingRow?.plan_slug ?? null,
-            grace_ends_at: null,
-            current_period_end: appleEntitlement.expiresAt
-                ? wireTimestamp(appleEntitlement.expiresAt)
-                : null,
-            cancel_at_period_end: false,
-            has_customer_portal: Boolean(billingRow?.dodo_customer_id),
-            plans: HOSTED_PLANS,
-        };
-    }
-
-    let evaluated: EvaluatedRow;
-    if (billingRow) {
-        evaluated = evaluateBillingRow(billingRow, grandfatheredEnd, currentTime);
-    } else if (grandfatheredEnd) {
-        const inGrace = currentTime < grandfatheredEnd;
-        evaluated = {
-            status: inGrace ? 'grace' : 'expired',
-            entitled: inGrace,
-            graceEndsAt: grandfatheredEnd,
-        };
-    } else {
-        evaluated = { status: 'unpaid', entitled: mode === 'disabled', graceEndsAt: null };
-    }
-
-    return {
-        workspace_id: workspaceId,
-        enforcement_mode: mode,
-        access_allowed: mode === 'disabled' ? true : evaluated.entitled,
-        billing_status: evaluated.status,
-        billing_provider: billingRow?.dodo_subscription_id ? 'dodo' : 'none',
-        plan_slug: billingRow?.plan_slug ?? null,
-        grace_ends_at: evaluated.graceEndsAt ? wireTimestamp(evaluated.graceEndsAt) : null,
-        current_period_end: billingRow?.current_period_end
-            ? wireTimestamp(billingRow.current_period_end)
-            : null,
-        cancel_at_period_end: billingRow?.cancel_at_period_end === 1,
-        has_customer_portal: Boolean(billingRow?.dodo_customer_id),
-        plans: HOSTED_PLANS,
-    };
-}
-
-export function isSubscriptionWebhookType(type: string): boolean {
-    return subscriptionWebhookTypes.has(type);
-}
-
-export function mapDodoSubscriptionStatus(
-    dodoStatus: unknown,
-    eventType: string,
-): BillingStatus {
-    if (typeof dodoStatus === 'string') {
-        switch (dodoStatus) {
-            case 'active':
-                return 'active';
-            case 'past_due':
-                return 'past_due';
-            case 'on_hold':
-                return 'on_hold';
-            case 'paused':
-                return 'paused';
-            case 'cancelled':
-                return 'cancelled';
-            case 'expired':
-            case 'failed':
-                return 'expired';
-            case 'pending':
-                return 'unpaid';
+    async applyDodoWebhookEvent(input: {
+        webhookId: string;
+        eventType: string;
+        subscriptionId: string | null;
+        billingId: string | null;
+        dodoRow: DodoSubscriptionRow | null;
+        receivedAt: string;
+    }): Promise<{ duplicate: boolean }> {
+        const statements: D1PreparedStatement[] = [
+            this.db.prepare(
+                'INSERT INTO dodo_webhook_events ' +
+                '(webhook_id,event_type,subscription_id,billing_id,received_at) ' +
+                'VALUES (?,?,?,?,?)',
+            ).bind(
+                input.webhookId,
+                input.eventType,
+                input.subscriptionId,
+                input.billingId,
+                input.receivedAt,
+            ),
+        ];
+        if (input.dodoRow) {
+            const r = input.dodoRow;
+            statements.push(this.db.prepare(
+                'INSERT INTO dodo_subscriptions ' +
+                '(billing_id,billing_status,plan_slug,dodo_customer_id,dodo_subscription_id,' +
+                'dodo_product_id,grace_ends_at,current_period_end,cancel_at_period_end,' +
+                'updated_at) VALUES (?,?,?,?,?,?,?,?,?,?) ' +
+                'ON CONFLICT(billing_id) DO UPDATE SET ' +
+                'billing_status=excluded.billing_status,' +
+                'plan_slug=COALESCE(excluded.plan_slug,dodo_subscriptions.plan_slug),' +
+                'dodo_customer_id=COALESCE(' +
+                'excluded.dodo_customer_id,dodo_subscriptions.dodo_customer_id),' +
+                'dodo_subscription_id=COALESCE(' +
+                'excluded.dodo_subscription_id,dodo_subscriptions.dodo_subscription_id),' +
+                'dodo_product_id=COALESCE(' +
+                'excluded.dodo_product_id,dodo_subscriptions.dodo_product_id),' +
+                'grace_ends_at=COALESCE(' +
+                'dodo_subscriptions.grace_ends_at,excluded.grace_ends_at),' +
+                'current_period_end=COALESCE(' +
+                'excluded.current_period_end,dodo_subscriptions.current_period_end),' +
+                'cancel_at_period_end=excluded.cancel_at_period_end,' +
+                'updated_at=excluded.updated_at ' +
+                'WHERE dodo_subscriptions.dodo_subscription_id IS NULL ' +
+                'OR dodo_subscriptions.dodo_subscription_id=excluded.dodo_subscription_id ' +
+                "OR excluded.billing_status IN ('active','past_due') " +
+                "OR dodo_subscriptions.billing_status NOT IN ('active','past_due')",
+            ).bind(
+                r.billing_id,
+                r.billing_status,
+                r.plan_slug,
+                r.dodo_customer_id,
+                r.dodo_subscription_id,
+                r.dodo_product_id,
+                r.grace_ends_at,
+                r.current_period_end,
+                r.cancel_at_period_end,
+                r.updated_at,
+            ));
         }
-    }
-    switch (eventType) {
-        case 'subscription.active':
-        case 'subscription.renewed':
-        case 'subscription.unpaused':
-            return 'active';
-        case 'subscription.past_due':
-            return 'past_due';
-        case 'subscription.on_hold':
-            return 'on_hold';
-        case 'subscription.paused':
-            return 'paused';
-        case 'subscription.cancelled':
-            return 'cancelled';
-        case 'subscription.expired':
-        case 'subscription.failed':
-            return 'expired';
-        default:
-            return 'unpaid';
-    }
-}
-
-export function normalizeOptionalTimestamp(value: unknown): string | null {
-    if (typeof value !== 'string' || !value.trim()) {
-        return null;
-    }
-    try {
-        return timestamp(value.trim());
-    } catch {
-        const parsed = Date.parse(value.trim());
-        if (!Number.isFinite(parsed)) {
-            return null;
+        try {
+            await this.db.batch(statements);
+            return { duplicate: false };
+        } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            if (message.includes('UNIQUE constraint failed: dodo_webhook_events.webhook_id')) {
+                return { duplicate: true };
+            }
+            throw error;
         }
-        return timestamp(new Date(parsed).toISOString());
-    }
-}
-
-function nonEmptyString(value: unknown): string | null {
-    return typeof value === 'string' && value.trim() ? value.trim() : null;
-}
-
-export function extractWebhookSubscriptionFields(
-    eventType: string,
-    data: Row,
-    env: BillingEnv,
-) {
-    const subscriptionId = nonEmptyString(data.subscription_id);
-    const customer = record(data.customer) ? data.customer : null;
-    const customerId = nonEmptyString(customer?.customer_id) ?? nonEmptyString(data.customer_id);
-    const productId = nonEmptyString(data.product_id);
-    const metadata = record(data.metadata) ? data.metadata : null;
-    const metadataWorkspaceId = nonEmptyString(metadata?.workspace_id);
-    const metadataPlan = metadata && isPlanSlug(metadata.plan_slug) ? metadata.plan_slug : null;
-    const planSlug = planSlugForProductId(env, productId) ?? metadataPlan;
-    const billingStatus = mapDodoSubscriptionStatus(data.status, eventType);
-    const currentPeriodEnd = normalizeOptionalTimestamp(data.next_billing_date);
-    const cancelAtPeriodEnd = data.cancel_at_next_billing_date === true ? 1 : 0;
-
-    return {
-        subscriptionId,
-        customerId,
-        productId,
-        metadataWorkspaceId,
-        planSlug,
-        billingStatus,
-        currentPeriodEnd,
-        cancelAtPeriodEnd,
-    };
-}
-
-export function mapCheckoutPaymentStatus(
-    paymentStatus: unknown,
-): 'created' | 'succeeded' | 'failed' | 'expired' {
-    if (typeof paymentStatus !== 'string') {
-        return 'created';
-    }
-    switch (paymentStatus) {
-        case 'succeeded':
-        case 'active':
-            return 'succeeded';
-        case 'failed':
-        case 'cancelled':
-            return 'failed';
-        case 'expired':
-            return 'expired';
-        default:
-            return 'created';
     }
 }

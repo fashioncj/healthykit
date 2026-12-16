@@ -1,4 +1,7 @@
 import { assert } from './assert';
+import { entitlement, verifyAppleJws } from './apple-billing';
+import { Billing } from './billing';
+import { Directory } from './directory';
 import {
     billingEnforcementMode,
     createDodoClient,
@@ -12,10 +15,11 @@ import {
     validatedReturnUrl,
     webhookMaxBytes,
     type BillingEnv,
-    type WorkspaceBillingRow,
-} from './billing';
+    type DodoSubscriptionRow,
+} from './dodo';
+import { countUsage, dayMs, historyDays, planState } from './release';
 import {
-    Store, HttpError, capacity, now, record, type Auth, type Kind, type Row, type Table,
+    Store, HttpError, capacity, now, record, timestamp, type Auth, type Kind, type Row, type Table,
 } from './store';
 
 // The hosted HealthSync API. Every route answers JSON with the same CORS headers, and every
@@ -24,12 +28,20 @@ import {
 
 type WorkerEnv = BillingEnv & {
     DB: D1Database;
+    DIRECTORY: D1Database;
+    SHARD_1: D1Database;
+    SHARD_2: D1Database;
     PROVISION_LIMITER: RateLimit;
     TOKEN_LIMITER: RateLimit;
-    USAGE?: AnalyticsEngineDataset;
     TOKEN_HASH_SECRET?: string;
     HOSTED_PUBLIC_BASE_URL?: string;
+    LATEST_APP_VERSION?: string;
+    MINIMUM_APP_VERSION?: string;
     MIGRATION_STATE?: string;
+    PAYWALL_STATE?: string;
+    PAYWALL_LAUNCH_AT?: string;
+    ALLOW_APPLE_SANDBOX_BILLING?: string;
+    USAGE?: AnalyticsEngineDataset;
 };
 
 // What every authenticated route needs once the service is known to be ready.
@@ -37,12 +49,15 @@ type Service = {
     request: Request;
     env: WorkerEnv;
     store: Store;
+    directory: Directory;
+    billing: Billing;
     secret: string;
     base: string;
 };
 
 // The route that a request reached, kept outside the handler so that failures can log it.
 type RequestState = { route: string };
+type RoutedAuth = Auth & { billingId: string };
 
 const cors = {
     'Access-Control-Allow-Origin': '*',
@@ -77,13 +92,13 @@ export default {
         if (request.method === 'OPTIONS') {
             return new Response(null, { status: 204, headers: cors });
         }
-        const store = new Store(env.DB);
         const state: RequestState = { route: 'unknown' };
         try {
-            return await fetchRoute(request, env, store, state);
+            return await fetchRoute(request, env, state);
         } catch (error) {
             const status = error instanceof HttpError ? error.status : 500;
             console.error('healthsync_request_failed', { route: state.route, status });
+            countUsage(env.USAGE, request, 'request', state.route, status);
             const detail = error instanceof HttpError ? error.message : 'Internal server error';
             const body = error instanceof HttpError && error.extra
                 ? { detail, ...error.extra }
@@ -96,17 +111,19 @@ export default {
 async function fetchRoute(
     request: Request,
     env: WorkerEnv,
-    store: Store,
     state: RequestState,
 ): Promise<Response> {
     const url = new URL(request.url);
+    const { DB, SHARD_1, SHARD_2 } = env;
+    const store = new Store(DB);
+    const directory = new Directory(env.DIRECTORY, { DB, SHARD_1, SHARD_2 });
     if (url.pathname === '/health') {
         if (request.method === 'GET') {
             state.route = 'health';
-            return health(env, store);
+            return health(env, store, directory);
         }
     }
-    const service = serviceReady(request, env, store);
+    const service = await serviceReady(request, env, store, directory);
     const result = await routeResult(service, url, state);
     if (result === routeNotFound) {
         return json({ detail: 'Not found' }, 404);
@@ -115,18 +132,22 @@ async function fetchRoute(
     const serialized = serialize(result);
     const response = respond(serialized);
     console.info('healthsync_capacity', { route: state.route, ...store.finish(serialized.bytes) });
+    countUsage(env.USAGE, request, 'request', state.route, 200);
+    if (store.firstSyncToday) countUsage(env.USAGE, request, 'daily_active', state.route, 200);
     return response;
 }
 
-async function health(env: WorkerEnv, store: Store): Promise<Response> {
+async function health(env: WorkerEnv, store: Store, directory: Directory): Promise<Response> {
     let database = false;
+    let active = false;
     try {
         await store.health();
+        const routingActive = await directory.active();
+        active = env.MIGRATION_STATE === 'active' && routingActive;
         database = true;
     } catch {
         // Health reports a database failure as not ready; the error itself stays private.
     }
-    const active = env.MIGRATION_STATE === 'active';
     const ready = database && active && healthConfigured(env);
     assert(typeof ready === 'boolean', 'Readiness is reported as a boolean');
     const body = { ok: ready, ready, database, migration_state: active ? 'active' : 'locked' };
@@ -144,21 +165,31 @@ function healthConfigured(env: WorkerEnv): boolean {
 }
 
 // Every route except health waits for the migration and the token secret.
-function serviceReady(request: Request, env: WorkerEnv, store: Store): Service {
-    if (env.MIGRATION_STATE !== 'active') {
+async function serviceReady(request: Request, env: WorkerEnv, store: Store,
+    directory: Directory): Promise<Service> {
+    if (env.MIGRATION_STATE !== 'active' || !await directory.active()) {
         throw new HttpError(503, 'Migration in progress; retry later');
     }
     if (!env.TOKEN_HASH_SECRET) {
         throw new HttpError(503, serviceNotReadyMessage);
     }
     const base = (env.HOSTED_PUBLIC_BASE_URL ?? baseUrlDefault).replace(/\/$/, '');
-    return { request, env, store, secret: env.TOKEN_HASH_SECRET, base };
+    const billing = new Billing(env.DIRECTORY);
+    return { request, env, store, directory, billing, secret: env.TOKEN_HASH_SECRET, base };
 }
 
 async function routeResult(service: Service, url: URL, state: RequestState) {
     const { request, env, store } = service;
     const path = url.pathname;
     if (request.method === 'POST') {
+        if (path === '/api/billing/apple/transaction') {
+            state.route = 'billing_transaction';
+            return billingTransaction(service);
+        }
+        if (path === '/api/billing/apple/notifications') {
+            state.route = 'billing_notification';
+            return billingNotification(service);
+        }
         if (path === '/api/hosted/workspaces') {
             state.route = 'provision';
             const address = request.headers.get('CF-Connecting-IP') || 'unknown';
@@ -190,18 +221,26 @@ async function routeResult(service: Service, url: URL, state: RequestState) {
             state.route = 'ingest';
             const auth = await authenticate(service, 'ingest');
             await requireHostedEntitlement(service, auth);
-            const appVersion = request.headers.get('X-App-Version');
-            return store.ingest(auth, await jsonBody(request), appVersion);
+            const free = env.PAYWALL_STATE === 'enforced' &&
+                (await resolvePlan(service, auth)).state === 'free';
+            const window = free ? timestamp(new Date(Date.now() - historyDays * dayMs)
+                .toISOString()) : undefined;
+            return store.ingest(auth, await jsonBody(request), request.headers.get('X-App-Version'),
+                window);
         }
     }
     if (request.method === 'GET') {
         if (path === '/api/app/config') {
             state.route = 'config';
-            return appConfig(service.env);
+            return {
+                minimum_version: env.MINIMUM_APP_VERSION ?? '1.0',
+                latest_version: env.LATEST_APP_VERSION ?? env.MINIMUM_APP_VERSION ?? '1.0',
+                app_store_url: 'https://apps.apple.com/app/id6776575569',
+            };
         }
         if (path === '/api/hosted/plan') {
             state.route = 'plan';
-            return hostedPlan(service);
+            return planFor(service, await authenticate(service, 'ingest'));
         }
         if (path === '/api/hosted/billing/status') {
             state.route = 'billing_status';
@@ -224,15 +263,122 @@ async function routeResult(service: Service, url: URL, state: RequestState) {
     return routeNotFound;
 }
 
+function allowAppleSandbox(env: WorkerEnv): boolean {
+    return env.ALLOW_APPLE_SANDBOX_BILLING === 'true';
+}
+
+async function entitlementForAuth(service: Service, auth: RoutedAuth) {
+    const [createdAt, appleExpiresAt, dodoRow] = await Promise.all([
+        service.store.createdAt(auth),
+        service.billing.expiry(auth.billingId, allowAppleSandbox(service.env)),
+        service.billing.dodoSubscription(auth.billingId),
+    ]);
+    return evaluateEntitlement(
+        auth.workspaceId,
+        createdAt,
+        dodoRow,
+        service.env,
+        appleExpiresAt,
+    );
+}
+
+async function requireHostedEntitlement(service: Service, auth: RoutedAuth) {
+    if (billingEnforcementMode(service.env) !== 'enforce') {
+        return;
+    }
+    const decision = await entitlementForAuth(service, auth);
+    if (!decision.access_allowed) {
+        throw new HttpError(
+            402,
+            'Hosted storage requires an active subscription ($5/month or $15/year).',
+            {
+                code: 'payment_required',
+                billing_status: decision.billing_status,
+                grace_ends_at: decision.grace_ends_at,
+            },
+        );
+    }
+}
+
+async function resolvePlan(service: Service, auth: RoutedAuth) {
+    const createdAt = await service.store.createdAt(auth);
+    const appleExpiresAt = await service.billing.expiry(
+        auth.billingId, allowAppleSandbox(service.env),
+    );
+    const dodoRow = await service.billing.dodoSubscription(auth.billingId);
+    const dodoDecision = evaluateEntitlement(
+        auth.workspaceId,
+        createdAt,
+        dodoRow,
+        service.env,
+        appleExpiresAt,
+    );
+    const effectiveExpiry = dodoDecision.billing_provider === 'dodo' &&
+        (dodoDecision.billing_status === 'active' || dodoDecision.billing_status === 'past_due')
+        ? (dodoDecision.current_period_end ?? 'lifetime')
+        : appleExpiresAt;
+    return planState(createdAt, effectiveExpiry, service.env.PAYWALL_LAUNCH_AT);
+}
+
+async function planFor(service: Service, auth: RoutedAuth) {
+    const plan = await resolvePlan(service, auth);
+    const decision = await entitlementForAuth(service, auth);
+    const hash = await tokenHash('app-account:' + auth.workspaceId, service.secret);
+    return {
+        workspace_id: auth.workspaceId,
+        ...plan,
+        paywall_enforced: service.env.PAYWALL_STATE === 'enforced' ||
+            decision.enforcement_mode === 'enforce',
+        billing_status: decision.billing_status,
+        billing_provider: decision.billing_provider,
+        access_allowed: decision.access_allowed,
+        grace_ends_at: decision.grace_ends_at,
+        plans: decision.plans,
+        app_account_token: hash.slice(0, 32).replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/,
+            '$1-$2-$3-$4-$5'),
+        archive: null,
+    };
+}
+
+async function billingTransaction(service: Service) {
+    const auth = await authenticate(service, 'ingest');
+    const payload = await jsonBody(service.request);
+    const e = entitlement(
+        await verifyAppleJws(payload.signed_transaction),
+        allowAppleSandbox(service.env),
+    );
+    await service.store.recheck(auth);
+    await service.billing.entitle(auth.billingId, e);
+    return planFor(service, auth);
+}
+
+async function billingNotification(service: Service) {
+    const { request, env, billing } = service;
+    const address = request.headers.get('CF-Connecting-IP') ?? 'unknown';
+    await admit(env.TOKEN_LIMITER, 'apple:' + address);
+    const notification = await verifyAppleJws((await jsonBody(request)).signedPayload);
+    if (notification.data?.signedTransactionInfo) {
+        const e = entitlement(
+            await verifyAppleJws(notification.data.signedTransactionInfo),
+            allowAppleSandbox(env),
+        );
+        await billing.renew(e);
+    }
+    return { ok: true };
+}
+
 async function rotate(service: Service) {
     const auth = await authenticate(service, 'ingest');
     await requireHostedEntitlement(service, auth);
+    service.store.requireWritable();
     const agent_token = randomToken('hs_agent');
+    const hash = await tokenHash(agent_token, service.secret);
+    await service.directory.registerToken(auth.workspaceId, hash);
     await service.store.rotate(auth, {
         id: randomToken('tok'),
         workspace_id: auth.workspaceId,
         kind: 'agent_read',
-        token_hash: await tokenHash(agent_token, service.secret),
+        token_hash: hash,
         created_at: now(),
     });
     return {
@@ -285,7 +431,7 @@ async function agentHealthData(store: Store, auth: Auth, url: URL) {
     };
 }
 
-async function authenticate(service: Service, kind: Kind): Promise<Auth> {
+async function authenticate(service: Service, kind: Kind): Promise<RoutedAuth> {
     const authorization = service.request.headers.get('Authorization') ?? '';
     const token = authorization.startsWith('Bearer ') ? authorization.slice(7).trim() : '';
     if (!token) {
@@ -293,14 +439,17 @@ async function authenticate(service: Service, kind: Kind): Promise<Auth> {
     }
     const hash = await tokenHash(token, service.secret);
     await admit(service.env.TOKEN_LIMITER, hash);
-    const auth = await service.store.authenticate(hash, kind);
+    const route = await service.directory.resolve(hash);
+    service.store.use(
+        service.directory.database(route.binding), route.binding, route.writable === 1,
+    );
+    const auth = await service.store.authenticate(hash, kind, route.workspace_id);
     assert(auth.hash === hash, 'Authentication keeps the token hash');
-    return auth;
+    return { ...auth, billingId: route.billing_id };
 }
 
-// Creates a workspace with fresh tokens. A reset replaces the authenticated workspace while
-// preserving any active billing entitlement or remaining grandfathered grace period.
-async function create(service: Service, payload: Row, oldAuth?: Auth) {
+// Creates a workspace with fresh tokens. A reset replaces the authenticated workspace.
+async function create(service: Service, payload: Row, oldAuth?: RoutedAuth) {
     const at = now();
     const workspace_id = randomToken('wk');
     const ingest_token = randomToken('hs_ingest');
@@ -315,33 +464,31 @@ async function create(service: Service, payload: Row, oldAuth?: Auth) {
     })));
     assert(tokens.length === kinds.length, 'Each token kind is provisioned');
     const label = typeof payload.label === 'string' ? payload.label : null;
-    let preservedGraceEndsAt: string | null = null;
+    if (!oldAuth) {
+        const shard = await service.directory.allocate();
+        service.store.use(service.directory.database(shard.binding), shard.binding, true);
+    }
+    service.store.requireWritable();
     if (oldAuth) {
-        const previous = await service.store.workspaceBillingContext(oldAuth.workspaceId);
-        if (!previous.billing) {
-            preservedGraceEndsAt = grandfatheredGraceEnd(previous.createdAt, service.env);
+        const existingDodo = await service.billing.dodoSubscription(oldAuth.billingId);
+        if (!existingDodo) {
+            const oldCreatedAt = await service.store.createdAt(oldAuth);
+            const graceEnd = grandfatheredGraceEnd(oldCreatedAt, service.env);
+            if (graceEnd) {
+                await service.billing.initGraceDodo(oldAuth.billingId, graceEnd, at);
+            }
         }
     }
-    const initialBilling = !oldAuth && billingEnforcementMode(service.env) === 'enforce'
-        ? {
-            workspace_id,
-            billing_status: 'unpaid',
-            plan_slug: null,
-            dodo_customer_id: null,
-            dodo_subscription_id: null,
-            dodo_product_id: null,
-            grace_ends_at: null,
-            current_period_end: null,
-            cancel_at_period_end: 0,
-            updated_at: at,
-        }
-        : null;
-    await service.store.provision(
-        { id: workspace_id, created_at: at, label },
-        tokens,
-        oldAuth,
-        { initialBilling, preservedGraceEndsAt },
-    );
+    await service.directory.register(workspace_id, service.store.binding,
+        tokens.map(token => token.token_hash), oldAuth?.billingId);
+    if (!oldAuth && billingEnforcementMode(service.env) === 'enforce') {
+        await service.billing.initUnpaidDodo(workspace_id, at);
+    }
+    await service.store.provision({ id: workspace_id, created_at: at, label }, tokens, oldAuth);
+    if (oldAuth) {
+        // The shard transaction has already invalidated the old tokens.
+        await service.directory.remove(oldAuth.workspaceId).catch(() => undefined);
+    }
     return {
         workspace_id,
         backend_url: service.base,
@@ -351,83 +498,50 @@ async function create(service: Service, payload: Row, oldAuth?: Auth) {
     };
 }
 
-async function entitlementForWorkspace(service: Service, workspaceId: string) {
-    const context = await service.store.workspaceBillingContext(workspaceId);
-    return evaluateEntitlement(
-        workspaceId,
-        context.createdAt,
-        context.billing as WorkspaceBillingRow | null,
-        service.env,
-        context.appleEntitlement,
-    );
-}
-
-function appConfig(env: WorkerEnv) {
-    const minimum = env.MINIMUM_APP_VERSION ?? '1.0';
-    return {
-        minimum_version: minimum,
-        latest_version: env.LATEST_APP_VERSION ?? minimum,
-        app_store_url: 'https://apps.apple.com/app/id6776575569',
-    };
-}
-
-async function hostedPlan(service: Service) {
-    const auth = await authenticate(service, 'ingest');
-    const decision = await entitlementForWorkspace(service, auth.workspaceId);
-    const state = decision.billing_status === 'active' || decision.billing_status === 'past_due'
-        ? 'plus'
-        : decision.billing_status === 'grace'
-            ? 'grace'
-            : 'free';
-    return {
-        workspace_id: auth.workspaceId,
-        state,
-        paywall_enforced: decision.enforcement_mode === 'enforce',
-        billing_status: decision.billing_status,
-        billing_provider: decision.billing_provider,
-        access_allowed: decision.access_allowed,
-        grace_ends_at: decision.grace_ends_at,
-        plus_expires_at: decision.current_period_end,
-        plans: decision.plans,
-    };
-}
-
-async function requireHostedEntitlement(service: Service, auth: Auth) {
-    if (billingEnforcementMode(service.env) !== 'enforce') {
-        return;
+function serialize(payload: unknown) {
+    const body = JSON.stringify(payload);
+    const bytes = encoder.encode(body).length;
+    if (bytes > capacity.responseBytes) {
+        throw new HttpError(503, 'Result capacity exceeded; narrow the requested range');
     }
-    const decision = await entitlementForWorkspace(service, auth.workspaceId);
-    if (!decision.access_allowed) {
-        throw new HttpError(
-            402,
-            'Hosted storage requires an active subscription ($5/month or $15/year).',
-            {
-                code: 'payment_required',
-                billing_status: decision.billing_status,
-                grace_ends_at: decision.grace_ends_at,
-            },
-        );
+    return { body, bytes };
+}
+
+function respond({ body }: { body: string }, status = 200) {
+    assert(Number.isInteger(status), 'A status is an integer');
+    assert(status >= 200, 'A status is a success or an error');
+    assert(status <= 599, 'A status is a success or an error');
+    const headers: Record<string, string> = { ...cors, 'Content-Type': 'application/json' };
+    if (status === 503) {
+        headers['Retry-After'] = retryAfterUnavailableSeconds;
+    } else if (status === 429) {
+        headers['Retry-After'] = retryAfterLimitedSeconds;
     }
+    return new Response(body, { status, headers });
+}
+
+function json(payload: unknown, status = 200) {
+    return respond(serialize(payload), status);
 }
 
 async function billingStatus(service: Service) {
     const auth = await authenticate(service, 'ingest');
-    return entitlementForWorkspace(service, auth.workspaceId);
+    return entitlementForAuth(service, auth);
 }
 
 async function assertNoDuplicateCheckout(
     service: Service,
-    auth: Auth,
-    billing: WorkspaceBillingRow | null,
+    auth: RoutedAuth,
+    dodoRow: DodoSubscriptionRow | null,
     client: ReturnType<typeof createDodoClient>,
 ) {
-    if (billing?.billing_status === 'active' || billing?.billing_status === 'past_due') {
+    if (dodoRow?.billing_status === 'active' || dodoRow?.billing_status === 'past_due') {
         throw new HttpError(
             409,
             'Workspace already has an active subscription; use the billing portal to manage it',
         );
     }
-    const latest = await service.store.latestCheckoutSessionForWorkspace(auth.workspaceId);
+    const latest = await service.billing.latestCheckoutSession(auth.billingId);
     if (!latest || latest.status === 'failed' || latest.status === 'expired') {
         return;
     }
@@ -438,8 +552,8 @@ async function assertNoDuplicateCheckout(
         const retrieved = await client.checkoutSessions.retrieve(latest.session_id as string);
         const mapped = mapCheckoutPaymentStatus(retrieved.payment_status);
         if (mapped !== latest.status) {
-            await service.store.updateCheckoutSessionStatus(
-                auth,
+            await service.billing.updateCheckoutSessionStatus(
+                auth.billingId,
                 latest.session_id as string,
                 mapped,
                 now(),
@@ -463,11 +577,10 @@ async function billingCheckout(service: Service, payload: Row) {
     const plan = payload.plan;
     const productId = productIdForPlan(service.env, plan);
     const returnUrl = validatedReturnUrl(service.env, payload.return_url);
-    const context = await service.store.workspaceBillingContext(auth.workspaceId);
-    const billing = context.billing as WorkspaceBillingRow | null;
+    const dodoRow = await service.billing.dodoSubscription(auth.billingId);
     const client = createDodoClient(service.env, { requireApiKey: true });
-    await assertNoDuplicateCheckout(service, auth, billing, client);
-    const existingCustomerId = billing?.dodo_customer_id;
+    await assertNoDuplicateCheckout(service, auth, dodoRow, client);
+    const existingCustomerId = dodoRow?.dodo_customer_id;
     const email = typeof payload.email === 'string' && payload.email.trim()
         ? payload.email.trim()
         : null;
@@ -481,6 +594,7 @@ async function billingCheckout(service: Service, payload: Row) {
             product_cart: [{ product_id: productId, quantity: 1 }],
             ...(customer ? { customer } : {}),
             metadata: {
+                billing_id: auth.billingId,
                 workspace_id: auth.workspaceId,
                 plan_slug: plan,
             },
@@ -493,10 +607,9 @@ async function billingCheckout(service: Service, payload: Row) {
         throw new HttpError(502, 'Checkout provider returned an incomplete session');
     }
     const at = now();
-    await service.store.saveCheckoutSession(auth, {
+    await service.billing.saveCheckoutSession({
         session_id: session.session_id,
-        workspace_id: auth.workspaceId,
-        original_workspace_id: auth.workspaceId,
+        billing_id: auth.billingId,
         plan_slug: plan,
         product_id: productId,
         status: 'created',
@@ -512,7 +625,7 @@ async function billingCheckout(service: Service, payload: Row) {
 
 async function billingCheckoutStatus(service: Service, sessionId: string) {
     const auth = await authenticate(service, 'ingest');
-    const owned = await service.store.checkoutSessionForWorkspace(auth.workspaceId, sessionId);
+    const owned = await service.billing.checkoutSession(auth.billingId, sessionId);
     if (!owned) {
         throw new HttpError(404, 'Checkout session not found');
     }
@@ -525,9 +638,14 @@ async function billingCheckoutStatus(service: Service, sessionId: string) {
     }
     const mappedStatus = mapCheckoutPaymentStatus(retrieved.payment_status);
     if (mappedStatus !== owned.status) {
-        await service.store.updateCheckoutSessionStatus(auth, sessionId, mappedStatus, now());
+        await service.billing.updateCheckoutSessionStatus(
+            auth.billingId,
+            sessionId,
+            mappedStatus,
+            now(),
+        );
     }
-    const billing = await entitlementForWorkspace(service, auth.workspaceId);
+    const billing = await entitlementForAuth(service, auth);
     return {
         session_id: sessionId,
         plan_slug: owned.plan_slug,
@@ -539,8 +657,8 @@ async function billingCheckoutStatus(service: Service, sessionId: string) {
 
 async function billingPortal(service: Service, payload: Row) {
     const auth = await authenticate(service, 'ingest');
-    const context = await service.store.workspaceBillingContext(auth.workspaceId);
-    const customerId = (context.billing as WorkspaceBillingRow | null)?.dodo_customer_id;
+    const dodoRow = await service.billing.dodoSubscription(auth.billingId);
+    const customerId = dodoRow?.dodo_customer_id;
     if (!customerId) {
         throw new HttpError(404, 'No billing account found for this workspace');
     }
@@ -579,7 +697,6 @@ async function reconcileCanonicalSubscription(
             : data.metadata;
         return { ...data, ...latest, metadata: latestMeta };
     } catch {
-        // Fall back to the cryptographically verified webhook payload on transient Dodo API error.
         return data;
     }
 }
@@ -613,12 +730,12 @@ async function dodoWebhook(service: Service) {
     const { webhookId, type, data } = await verifyDodoWebhook(service);
     const receivedAt = now();
     if (!isSubscriptionWebhookType(type)) {
-        const res = await service.store.applyWebhookBillingEvent({
+        const res = await service.billing.applyDodoWebhookEvent({
             webhookId,
             eventType: type,
             subscriptionId: null,
-            workspaceId: null,
-            billingRow: null,
+            billingId: null,
+            dodoRow: null,
             receivedAt,
         });
         return { received: true, duplicate: res.duplicate };
@@ -631,14 +748,14 @@ async function dodoWebhook(service: Service) {
         data,
     );
     const fields = extractWebhookSubscriptionFields(type, canonical, service.env);
-    const workspaceId = await service.store.resolveWebhookWorkspaceId(
-        fields.metadataWorkspaceId,
+    const billingId = await service.billing.resolveWebhookBillingId(
+        fields.metadataBillingId,
         fields.subscriptionId,
         fields.customerId,
     );
-    const billingRow = workspaceId
+    const dodoRow: DodoSubscriptionRow | null = billingId
         ? {
-            workspace_id: workspaceId,
+            billing_id: billingId,
             billing_status: fields.billingStatus,
             plan_slug: fields.planSlug,
             dodo_customer_id: fields.customerId,
@@ -650,41 +767,15 @@ async function dodoWebhook(service: Service) {
             updated_at: receivedAt,
         }
         : null;
-    const res = await service.store.applyWebhookBillingEvent({
+    const res = await service.billing.applyDodoWebhookEvent({
         webhookId,
         eventType: type,
         subscriptionId: fields.subscriptionId,
-        workspaceId,
-        billingRow,
+        billingId,
+        dodoRow,
         receivedAt,
     });
     return { received: true, duplicate: res.duplicate };
-}
-
-function serialize(payload: unknown) {
-    const body = JSON.stringify(payload);
-    const bytes = encoder.encode(body).length;
-    if (bytes > capacity.responseBytes) {
-        throw new HttpError(503, 'Result capacity exceeded; narrow the requested range');
-    }
-    return { body, bytes };
-}
-
-function respond({ body }: { body: string }, status = 200) {
-    assert(Number.isInteger(status), 'A status is an integer');
-    assert(status >= 200, 'A status is a success or an error');
-    assert(status <= 599, 'A status is a success or an error');
-    const headers: Record<string, string> = { ...cors, 'Content-Type': 'application/json' };
-    if (status === 503) {
-        headers['Retry-After'] = retryAfterUnavailableSeconds;
-    } else if (status === 429) {
-        headers['Retry-After'] = retryAfterLimitedSeconds;
-    }
-    return new Response(body, { status, headers });
-}
-
-function json(payload: unknown, status = 200) {
-    return respond(serialize(payload), status);
 }
 
 async function rawBodyText(request: Request, maxBytes: number): Promise<string> {

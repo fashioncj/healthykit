@@ -1,264 +1,154 @@
-import { HttpError } from './store';
+import { HttpError, type Row } from './store';
 
-// Apple App Store Server API / StoreKit 2 JWS verification, ported from the live
-// healthsync-api Worker so iOS IAP transactions and Server Notifications V2 feed
-// the same workspace entitlement as web Dodo Payments subscriptions.
-
-export const appleConfig = {
-    rootSha256: '63343abfb89a6a03ebb57e9b3f5fa7be7c4f5c756f3017b3a8c488c3653e9179',
-    bundleId: 'com.megabyte0x.HealthSync',
-    products: [
-        'com.megabyte0x.HealthSync.hosted.monthly',
-        'com.megabyte0x.HealthSync.hosted.yearly',
-        'com.megabyte0x.HealthSync.plus.yearly',
-        'com.megabyte0x.HealthSync.plus.lifetime',
-    ],
-    lifetimeProduct: 'com.megabyte0x.HealthSync.plus.lifetime',
-    workspacesPerSubscription: 5,
-} as const;
-
-export type AppleEntitlementRecord = {
-    original_transaction_id: string;
-    product_id: string;
-    environment: 'Production' | 'Sandbox';
-    expires_at: string | null;
-    revoked_at: string | null;
-    signed_at: string;
-};
-
-type DerNode = {
-    tag: number;
-    value: Uint8Array;
-    whole: Uint8Array;
-    end: number;
-};
-
+const appleRootSha256 = '63343abfb89a6a03ebb57e9b3f5fa7be7c4f5c756f3017b3a8c488c3653e9179';
+const bundleId = 'com.megabyte0x.HealthSync';
+const lifetimeProduct = bundleId + '.plus.lifetime';
+const products = [
+    bundleId + '.hosted.monthly',
+    bundleId + '.hosted.yearly',
+    bundleId + '.plus.yearly',
+    lifetimeProduct,
+];
+const curves = new Map<string, [string, number]>([
+    ['2a8648ce3d030107', ['P-256', 32]],
+    ['2b81040022', ['P-384', 48]],
+]);
+const hashes = new Map([
+    ['2a8648ce3d040302', 'SHA-256'],
+    ['2a8648ce3d040303', 'SHA-384'],
+]);
+const base64url = { alphabet: 'base64url' } as const;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
-const badAppleData = () => new HttpError(400, 'Invalid signed App Store data');
+const bad = () => new HttpError(400, 'Invalid signed App Store data');
+const iso = (at: number) => new Date(at).toISOString().slice(0, 19) + 'Z';
 
-const curves: Record<string, readonly [string, number]> = {
-    '2a8648ce3d030107': ['P-256', 32],
-    '2b81040022': ['P-384', 48],
-};
+type Bytes = Uint8Array<ArrayBuffer>;
+type Certificate = ReturnType<typeof certificate>;
 
-const hashes: Record<string, string> = {
-    '2a8648ce3d040302': 'SHA-256',
-    '2a8648ce3d040303': 'SHA-384',
-};
-
-function der(buf: Uint8Array, at = 0): DerNode {
+function der(buf: Bytes, at = 0) {
     let length = buf[at + 1];
     let head = 2;
     if (length & 128) {
-        const count = length & 127;
-        if (count < 1 || count > 4) {
-            throw badAppleData();
-        }
+        const n = length & 127;
+        if (n < 1 || n > 4) throw bad();
         length = 0;
-        for (let i = 0; i < count; i++) {
-            length = length * 256 + buf[at + 2 + i];
-        }
-        head += count;
+        for (let i = 0; i < n; i++) length = length * 256 + buf[at + 2 + i];
+        head += n;
     }
     const end = at + head + length;
-    if (at + head > buf.length || end > buf.length) {
-        throw badAppleData();
-    }
+    if (at + head > buf.length || end > buf.length) throw bad();
     return {
-        tag: buf[at],
-        value: buf.subarray(at + head, end),
-        whole: buf.subarray(at, end),
-        end,
+        tag: buf[at], value: buf.subarray(at + head, end), whole: buf.subarray(at, end), end,
     };
 }
 
-function children(node: Uint8Array): DerNode[] {
-    const out: DerNode[] = [];
-    for (let at = 0; at < node.length; at = out[out.length - 1].end) {
-        out.push(der(node, at));
-    }
+function children(buf: Bytes) {
+    const out = [];
+    for (let at = 0; at < buf.length; at = out[out.length - 1].end) out.push(der(buf, at));
     return out;
 }
 
-function asn1Time(node: DerNode): number {
-    const raw = decoder.decode(node.value);
-    const full = node.tag === 23
-        ? (Number(raw.slice(0, 2)) < 50 ? '20' : '19') + raw
-        : raw;
-    return Date.UTC(
-        +full.slice(0, 4),
-        +full.slice(4, 6) - 1,
-        +full.slice(6, 8),
-        +full.slice(8, 10),
-        +full.slice(10, 12),
-        +full.slice(12, 14),
-    );
+function time(node: ReturnType<typeof der>) {
+    const s = decoder.decode(node.value);
+    const t = node.tag === 23 ? (Number(s.slice(0, 2)) < 50 ? '20' : '19') + s : s;
+    return Date.UTC(+t.slice(0, 4), +t.slice(4, 6) - 1, +t.slice(6, 8),
+        +t.slice(8, 10), +t.slice(10, 12), +t.slice(12, 14));
 }
 
-function parseCertificate(bytes: Uint8Array) {
+function certificate(bytes: Bytes) {
     const [tbs, algorithm, signature] = children(der(bytes).value);
     const fields = children(tbs.value);
-    const offset = fields[0].tag === 160 ? 1 : 0;
-    const validity = children(fields[offset + 3].value);
+    const i = fields[0].tag === 160 ? 1 : 0;
+    const validity = children(fields[i + 3].value);
     return {
-        tbs: tbs.whole,
-        algorithm: algorithm.value,
-        signature: signature.value.subarray(1),
-        spki: fields[offset + 5].whole,
-        notBefore: asn1Time(validity[0]),
-        notAfter: asn1Time(validity[1]),
-        extensions: fields.find((f) => f.tag === 163)?.value ?? new Uint8Array(),
+        tbs: tbs.whole, algorithm: algorithm.value, signature: signature.value.subarray(1),
+        spki: fields[i + 5].whole, notBefore: time(validity[0]), notAfter: time(validity[1]),
+        extensions: fields.find(field => field.tag === 163)?.value ?? new Uint8Array(),
     };
 }
 
-async function importCertPublicKey(cert: ReturnType<typeof parseCertificate>) {
-    const curveOid = children(children(der(cert.spki).value)[0].value)[1]?.value.toHex();
-    const curve = curveOid ? curves[curveOid] : undefined;
-    if (!curve) {
-        throw badAppleData();
-    }
-    const key = await crypto.subtle.importKey(
-        'spki',
-        cert.spki,
-        { name: 'ECDSA', namedCurve: curve[0] },
-        false,
-        ['verify'],
-    );
-    return { key, size: curve[1] };
+async function publicKey(cert: Certificate) {
+    const oid = children(children(der(cert.spki).value)[0].value)[1]?.value.toHex();
+    const curve = curves.get(oid);
+    if (!curve) throw bad();
+    const [namedCurve, size] = curve;
+    const key = await crypto.subtle.importKey('spki', cert.spki, { name: 'ECDSA', namedCurve },
+        false, ['verify']);
+    return { key, size };
 }
 
-function rawEcdsaSignature(signature: Uint8Array, size: number): Uint8Array {
+function rawSignature(signature: Bytes, size: number) {
     const out = new Uint8Array(size * 2);
-    children(der(signature).value).forEach(({ value }, index) => {
-        const leading = Math.max(0, value.length - size);
-        if (index > 1 || value.subarray(0, leading).some((byte) => byte !== 0)) {
-            throw badAppleData();
-        }
-        const tail = value.subarray(leading);
-        out.set(tail, index * size + size - tail.length);
+    children(der(signature).value).forEach(({ value }, i) => {
+        const padding = Math.max(0, value.length - size);
+        if (i > 1 || value.subarray(0, padding).some(byte => byte !== 0)) throw bad();
+        const tail = value.subarray(padding);
+        out.set(tail, i * size + size - tail.length);
     });
     return out;
 }
 
-function hasOid(extensions: Uint8Array, oidHex: string): boolean {
-    const hex = extensions.toHex();
-    return [...hex.matchAll(new RegExp('060a' + oidHex, 'g'))].some((m) => (m.index ?? 1) % 2 === 0);
+function hasOid(extensions: Bytes, oid: string) {
+    return [...extensions.toHex().matchAll(new RegExp('060a' + oid, 'g'))]
+        .some(match => match.index % 2 === 0);
 }
 
-async function verifyAppleCertChain(ders: Uint8Array[], atMs: number) {
-    const certs = ders.map(parseCertificate);
-    const rootDigest = new Uint8Array(
-        await crypto.subtle.digest('SHA-256', ders[ders.length - 1]),
-    ).toHex();
-    if (rootDigest !== appleConfig.rootSha256) {
-        throw badAppleData();
-    }
-    for (const [index, cert] of certs.entries()) {
-        if (atMs < cert.notBefore || atMs > cert.notAfter) {
-            throw badAppleData();
-        }
-        const issuer = certs[Math.min(index + 1, certs.length - 1)];
-        const hash = hashes[children(cert.algorithm)[0].value.toHex()];
-        const { key, size } = await importCertPublicKey(issuer);
-        const ok = hash
-            ? await crypto.subtle.verify(
-                { name: 'ECDSA', hash },
-                key,
-                rawEcdsaSignature(cert.signature, size),
-                cert.tbs,
-            )
-            : false;
-        if (!ok) {
-            throw badAppleData();
-        }
+async function verifyChain(ders: Bytes[], at: number) {
+    const certs = ders.map(certificate);
+    const root = await crypto.subtle.digest('SHA-256', ders[ders.length - 1]);
+    if (new Uint8Array(root).toHex() !== appleRootSha256) throw bad();
+    for (const [i, cert] of certs.entries()) {
+        if (at < cert.notBefore || at > cert.notAfter) throw bad();
+        const { key, size } = await publicKey(certs[Math.min(i + 1, certs.length - 1)]);
+        const hash = hashes.get(children(cert.algorithm)[0].value.toHex());
+        if (!hash || !await crypto.subtle.verify({ name: 'ECDSA', hash }, key,
+            rawSignature(cert.signature, size), cert.tbs)) throw bad();
     }
     return certs;
 }
 
-export async function verifyAppleJws(jws: unknown): Promise<Record<string, unknown>> {
+export async function verifyAppleJws(jws: unknown): Promise<Row> {
     try {
         const parts = typeof jws === 'string' ? jws.split('.') : [];
-        if (parts.length !== 3) {
-            throw badAppleData();
-        }
-        const header = JSON.parse(
-            decoder.decode(Uint8Array.fromBase64(parts[0], { alphabet: 'base64url' })),
-        );
-        const payload = JSON.parse(
-            decoder.decode(Uint8Array.fromBase64(parts[1], { alphabet: 'base64url' })),
-        );
-        if (
-            header.alg !== 'ES256' ||
-            !Array.isArray(header.x5c) ||
-            header.x5c.length !== 3 ||
-            typeof payload !== 'object' ||
-            payload === null
-        ) {
-            throw badAppleData();
-        }
+        if (parts.length !== 3) throw bad();
+        const header = JSON.parse(decoder.decode(Uint8Array.fromBase64(parts[0], base64url)));
+        const payload = JSON.parse(decoder.decode(Uint8Array.fromBase64(parts[1], base64url)));
+        if (header.alg !== 'ES256' || !Array.isArray(header.x5c) || header.x5c.length !== 3 ||
+            typeof payload !== 'object' || payload === null) throw bad();
         const signedDate = Number(payload.signedDate);
-        const ders = header.x5c.map((cert: string) => Uint8Array.fromBase64(cert));
-        const [leaf, intermediate] = await verifyAppleCertChain(
-            ders,
+        const [leaf, intermediate] = await verifyChain(
+            header.x5c.map((cert: string) => Uint8Array.fromBase64(cert)),
             Number.isFinite(signedDate) ? signedDate : Date.now(),
         );
-        if (
-            !hasOid(leaf.extensions, '2a864886f76364060b01') ||
-            !hasOid(intermediate.extensions, '2a864886f76364060201')
-        ) {
-            throw badAppleData();
-        }
-        const signature = Uint8Array.fromBase64(parts[2], { alphabet: 'base64url' });
-        const { key } = await importCertPublicKey(leaf);
-        const valid = signature.length === 64 && await crypto.subtle.verify(
-            { name: 'ECDSA', hash: 'SHA-256' },
-            key,
-            signature,
+        if (!hasOid(leaf.extensions, '2a864886f76364060b01') ||
+            !hasOid(intermediate.extensions, '2a864886f76364060201')) throw bad();
+        const signature = Uint8Array.fromBase64(parts[2], base64url);
+        if (signature.length !== 64 || !await crypto.subtle.verify(
+            { name: 'ECDSA', hash: 'SHA-256' }, (await publicKey(leaf)).key, signature,
             encoder.encode(parts[0] + '.' + parts[1]),
-        );
-        if (!valid) {
-            throw badAppleData();
-        }
-        return payload as Record<string, unknown>;
+        )) throw bad();
+        return payload;
     } catch (error) {
-        throw error instanceof HttpError ? error : badAppleData();
+        throw error instanceof HttpError ? error : bad();
     }
 }
 
-function isoFromMs(ms: unknown): string | null {
-    if (ms === null || ms === undefined) {
-        return null;
-    }
-    const value = Number(ms);
-    if (!Number.isFinite(value)) {
-        return null;
-    }
-    return new Date(value).toISOString().slice(0, 19) + 'Z';
-}
-
-export function parseAppleEntitlement(
-    transaction: Record<string, unknown>,
-): AppleEntitlementRecord {
-    const productId = typeof transaction.productId === 'string' ? transaction.productId : '';
-    const lifetime = productId === appleConfig.lifetimeProduct;
-    const env = transaction.environment;
-    if (
-        transaction.bundleId !== appleConfig.bundleId ||
-        !(appleConfig.products as readonly string[]).includes(productId) ||
-        (env !== 'Production' && env !== 'Sandbox') ||
+export function entitlement(transaction: Row, allowSandbox = false) {
+    const lifetime = transaction.productId === lifetimeProduct;
+    const allowedEnvs = allowSandbox ? ['Production', 'Sandbox'] : ['Production'];
+    if (transaction.bundleId !== bundleId || !products.includes(transaction.productId) ||
+        !allowedEnvs.includes(transaction.environment) ||
         typeof transaction.originalTransactionId !== 'string' ||
         !Number.isFinite(Number(transaction.signedDate)) ||
-        (!lifetime && !Number.isFinite(Number(transaction.expiresDate)))
-    ) {
-        throw badAppleData();
-    }
+        (!lifetime && !Number.isFinite(Number(transaction.expiresDate)))) throw bad();
+    const at = (value: unknown) => value == null ? null : iso(Number(value));
     return {
         original_transaction_id: transaction.originalTransactionId,
-        product_id: productId,
-        environment: env,
-        expires_at: lifetime ? null : isoFromMs(transaction.expiresDate),
-        revoked_at: isoFromMs(transaction.revocationDate),
-        signed_at: isoFromMs(transaction.signedDate)!,
+        product_id: transaction.productId,
+        environment: transaction.environment,
+        expires_at: lifetime ? null : at(transaction.expiresDate),
+        revoked_at: at(transaction.revocationDate),
+        signed_at: at(transaction.signedDate),
     };
 }
