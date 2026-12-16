@@ -415,6 +415,46 @@ async function billingStatus(service: Service) {
     return entitlementForWorkspace(service, auth.workspaceId);
 }
 
+async function assertNoDuplicateCheckout(
+    service: Service,
+    auth: Auth,
+    billing: WorkspaceBillingRow | null,
+    client: ReturnType<typeof createDodoClient>,
+) {
+    if (billing?.billing_status === 'active' || billing?.billing_status === 'past_due') {
+        throw new HttpError(
+            409,
+            'Workspace already has an active subscription; use the billing portal to manage it',
+        );
+    }
+    const latest = await service.store.latestCheckoutSessionForWorkspace(auth.workspaceId);
+    if (!latest || latest.status === 'failed' || latest.status === 'expired') {
+        return;
+    }
+    if (latest.status === 'succeeded') {
+        throw new HttpError(409, 'Payment is already confirming; refresh billing status');
+    }
+    try {
+        const retrieved = await client.checkoutSessions.retrieve(latest.session_id as string);
+        const mapped = mapCheckoutPaymentStatus(retrieved.payment_status);
+        if (mapped !== latest.status) {
+            await service.store.updateCheckoutSessionStatus(
+                auth,
+                latest.session_id as string,
+                mapped,
+                now(),
+            );
+        }
+        if (mapped === 'succeeded' || retrieved.payment_status === 'processing') {
+            throw new HttpError(409, 'Payment is already confirming; refresh billing status');
+        }
+    } catch (error) {
+        if (error instanceof HttpError) {
+            throw error;
+        }
+    }
+}
+
 async function billingCheckout(service: Service, payload: Row) {
     const auth = await authenticate(service, 'ingest');
     if (!isPlanSlug(payload.plan)) {
@@ -424,7 +464,10 @@ async function billingCheckout(service: Service, payload: Row) {
     const productId = productIdForPlan(service.env, plan);
     const returnUrl = validatedReturnUrl(service.env, payload.return_url);
     const context = await service.store.workspaceBillingContext(auth.workspaceId);
-    const existingCustomerId = (context.billing as WorkspaceBillingRow | null)?.dodo_customer_id;
+    const billing = context.billing as WorkspaceBillingRow | null;
+    const client = createDodoClient(service.env, { requireApiKey: true });
+    await assertNoDuplicateCheckout(service, auth, billing, client);
+    const existingCustomerId = billing?.dodo_customer_id;
     const email = typeof payload.email === 'string' && payload.email.trim()
         ? payload.email.trim()
         : null;
@@ -432,7 +475,6 @@ async function billingCheckout(service: Service, payload: Row) {
         ? { customer_id: existingCustomerId }
         : (email ? { email } : undefined);
 
-    const client = createDodoClient(service.env, { requireApiKey: true });
     let session;
     try {
         session = await client.checkoutSessions.create({

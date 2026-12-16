@@ -563,6 +563,19 @@ export class Store {
         return results[0].results[0] ?? null;
     }
 
+    async latestCheckoutSessionForWorkspace(workspaceId: string): Promise<Row | null> {
+        const results = await this.batch([
+            this.statement(
+                'SELECT session_id,workspace_id,plan_slug,product_id,' +
+                'status,created_at,updated_at ' +
+                'FROM billing_checkout_sessions WHERE workspace_id=? ' +
+                'ORDER BY created_at DESC LIMIT 1',
+                [workspaceId],
+            ),
+        ]);
+        return results[0].results[0] ?? null;
+    }
+
     async updateCheckoutSessionStatus(
         auth: Auth,
         sessionId: string,

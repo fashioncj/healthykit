@@ -390,6 +390,14 @@ test('checkout enforces plan/return allowlists, auth, key guard, and ownership',
     assert.equal(ownStatus.status, 200);
     assert.equal(ownStatus.body.session_status, 'succeeded');
     assert.equal(ownStatus.body.billing.access_allowed, false);
+
+    // Retrying checkout while payment is already confirming is rejected with 409.
+    const dupCheckout = await call('/api/hosted/billing/checkout', {
+        token: wsA.ingest_token,
+        body: { plan: 'hosted_yearly' },
+        billingEnv: env,
+    });
+    assert.equal(dupCheckout.status, 409);
 });
 
 test('webhook verifies signature, deduplicates, reconciles out-of-order events', async () => {
