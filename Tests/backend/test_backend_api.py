@@ -12,9 +12,12 @@ from __future__ import annotations
 
 from copy import deepcopy
 from pathlib import Path
+from threading import Event
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import event
+from sqlalchemy.exc import OperationalError
 
 from backend.app import create_app
 from backend.config import Settings
@@ -96,6 +99,59 @@ def sample_payload(export_id: str = "11111111-1111-4111-8111-111111111111") -> d
             }
         ],
     }
+
+
+def test_readiness_reports_database_failure_and_recovery(tmp_path: Path) -> None:
+    client = make_client(tmp_path)
+    engine = client.app.state.session_factory.kw["bind"]
+
+    def fail_database(*_args: object) -> None:
+        raise OperationalError(None, None, RuntimeError("internal database detail"))
+
+    ready = client.get("/ready")
+    assert ready.status_code == 200
+    assert ready.json() == {"ok": True}
+
+    event.listen(engine, "before_cursor_execute", fail_database)
+    try:
+        unavailable = client.get("/ready")
+        assert unavailable.status_code == 503
+        assert unavailable.json() == {"ok": False}
+        health = client.get("/health")
+        assert health.status_code == 200
+        assert health.json() == {"ok": True}
+    finally:
+        event.remove(engine, "before_cursor_execute", fail_database)
+
+    recovered = client.get("/ready")
+    assert recovered.status_code == 200
+    assert recovered.json() == {"ok": True}
+
+
+def test_readiness_deadline_includes_pool_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("backend.app.READINESS_TIMEOUT_SECONDS", 0.2)
+    with make_client(tmp_path) as client:
+        engine = client.app.state.session_factory.kw["bind"]
+        release_checkout = Event()
+        checkouts = []
+
+        def stall_checkout(*_args: object) -> None:
+            checkouts.append(1)
+            if not release_checkout.wait(timeout=5):
+                raise AssertionError("The checkout outlasted the readiness response.")
+
+        event.listen(engine, "checkout", stall_checkout)
+        try:
+            for _ in range(2):
+                response = client.get("/ready")
+                assert response.status_code == 503
+                assert response.json() == {"ok": False}
+            assert checkouts == [1], "A second probe must not join a stalled checkout."
+            assert client.get("/health").status_code == 200
+        finally:
+            release_checkout.set()
 
 
 def test_sync_requires_bearer_token(tmp_path: Path) -> None:

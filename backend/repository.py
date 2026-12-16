@@ -19,8 +19,9 @@ import re
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import Select, Table, delete, desc, func, select, tuple_, update
+from sqlalchemy import Select, Table, delete, desc, func, literal, select, text, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -96,6 +97,16 @@ class WorkoutRouteConflictError(ValueError):
 
 class WorkoutRoutePayloadTooLargeError(ValueError):
     pass
+
+
+def readiness_check(db: Session) -> bool:
+    try:
+        if db.get_bind().dialect.name == "postgresql":
+            db.execute(text("SET LOCAL statement_timeout = '2s'"))
+        db.execute(select(literal(1)).select_from(WorkspaceRecord).limit(1)).close()
+    except SQLAlchemyError:
+        return False
+    return True
 
 
 # Hosted workspaces.
