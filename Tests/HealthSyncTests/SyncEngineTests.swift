@@ -2025,11 +2025,12 @@ final class UploadDestinationContractTests: XCTestCase {
 
 private final class NetworkRecordingURLProtocol: URLProtocol {
     private static let lock = NSLock()
-    private static var recorded: [String] = []
+    private static var recorded: [URLRequest] = []
     private static var delayedRejection: NetworkRecordingURLProtocol?
     private static var pausedResponses: [() -> Void] = []
     private static var pausesHostedReset = false
-    static var requests: [String] { lock.withLock { recorded } }
+    static var requests: [String] { lock.withLock { recorded.map { $0.url?.absoluteString ?? "" } } }
+    static var requestMethods: [String?] { lock.withLock { recorded.map(\.httpMethod) } }
     static var hasDelayedRejection: Bool { lock.withLock { delayedRejection != nil } }
     static var pausedRequestCount: Int { lock.withLock { pausedResponses.count } }
     static func reset(pausesHostedReset: Bool = false) {
@@ -2067,7 +2068,7 @@ private final class NetworkRecordingURLProtocol: URLProtocol {
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
-        Self.lock.withLock { Self.recorded.append(request.url?.absoluteString ?? "") }
+        Self.lock.withLock { Self.recorded.append(request) }
         guard let url = request.url else { return }
         let body: String
         let statusCode: Int
@@ -2830,8 +2831,12 @@ final class StorageOptInAppStateTests: XCTestCase {
         let hosted = try await store.loadSettings()
         XCTAssertEqual(hosted.storageMode, .hostedHealthSync)
         XCTAssertEqual(
-            NetworkRecordingURLProtocol.requests, ["https://mine.example/api/apple-health/sync"]
+            NetworkRecordingURLProtocol.requests, [
+                "https://mine.example/api/apple-health/sync",
+                "\(AppSettings.hostedBackendURL)/api/hosted/billing/status",
+            ]
         )
+        XCTAssertEqual(NetworkRecordingURLProtocol.requestMethods, ["POST", "GET"])
     }
 
     func testOwnBackendNegativeAcknowledgementDoesNotSaveDestination() async throws {
