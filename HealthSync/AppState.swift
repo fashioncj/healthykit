@@ -823,17 +823,21 @@ final class AppState: ObservableObject {
 
     @discardableResult
     func createHostedStorage() async -> Bool {
-        await saveDestination { try await createHostedWorkspace() }
+        let saved = await saveDestination { try await createHostedWorkspace() }
+        if saved { await refreshHostedBillingStatus() }
+        return saved
     }
 
     @discardableResult
     func useHostedStorage() async -> Bool {
-        await saveDestination {
+        let saved = await saveDestination {
             guard hasHostedIngestToken else { throw APIClientError.missingToken }
             var candidate = settings
             candidate.storageMode = .hostedHealthSync
             return try await commitDestination(candidate)
         }
+        if saved { await refreshHostedBillingStatus() }
+        return saved
     }
 
     /// Tests the backend URL and token the user entered and, only when the backend accepts the
@@ -1016,6 +1020,7 @@ final class AppState: ObservableObject {
             await startObserversIfPossible()
             updateAutomaticSyncScheduling()
         }
+        await refreshHostedBillingStatus()
     }
 
     func refreshHostedAgentToken() async {
