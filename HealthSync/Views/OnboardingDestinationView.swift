@@ -17,7 +17,6 @@ enum OnboardingDestinationCopy {
 }
 
 struct OnboardingDestinationView: View {
-    @Environment(\.openURL) private var openURL
     @EnvironmentObject private var appState: AppState
     @State private var choice: StorageMode?
     @State private var backendURL: String
@@ -241,20 +240,19 @@ struct OnboardingDestinationView: View {
             .disabled(isBusy)
             .accessibilityIdentifier("onboarding-create-hosted-storage")
 
-            if appState.pendingCheckoutSessionID != nil
-                || appState.hostedBillingStatus?.accessAllowed == false {
+            if appState.hostedBillingStatus?.accessAllowed == false {
                 Button {
                     Task {
-                        if await appState.reconcileHostedBillingAfterReturn() {
+                        if await appState.restoreAppleHostedPurchases() {
                             confirmedHosted = true
                         }
                     }
                 } label: {
-                    Label("Refresh payment status", systemImage: "arrow.clockwise")
+                    Label("Restore Purchases / Refresh Status", systemImage: "arrow.clockwise")
                         .font(.footnote.weight(.semibold))
                 }
                 .disabled(isBusy)
-                .accessibilityIdentifier("onboarding-hosted-refresh-payment")
+                .accessibilityIdentifier("onboarding-hosted-restore-purchases")
             }
         }
     }
@@ -273,10 +271,8 @@ struct OnboardingDestinationView: View {
             return
         }
         if !billing.accessAllowed {
-            if let checkoutURL = await appState.startHostedBillingCheckout(
-                plan: selectedHostedPlan
-            ) {
-                openURL(checkoutURL)
+            if await appState.purchaseHostedPlanWithAppleIAP(plan: selectedHostedPlan) {
+                confirmedHosted = true
             }
             return
         }

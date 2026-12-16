@@ -37,7 +37,8 @@ export class Billing {
                 'signed_at=excluded.signed_at,updated_at=excluded.updated_at ' +
                 'WHERE excluded.signed_at>=entitlements.signed_at ' +
                 'AND (entitlements.expires_at IS NOT NULL ' +
-                'AND (excluded.expires_at IS NULL OR excluded.expires_at>=entitlements.expires_at))',
+                'AND (excluded.expires_at IS NULL ' +
+                'OR excluded.expires_at>=entitlements.expires_at))',
             ).bind(e.original_transaction_id, id, e.product_id, e.environment, e.expires_at,
                 e.revoked_at, e.signed_at, now(), e.original_transaction_id, id,
                 workspacesPerSubscription, e.original_transaction_id, id,

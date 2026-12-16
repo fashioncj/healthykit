@@ -943,7 +943,9 @@ test('preserves /api/app/config, /api/hosted/plan, and legacy Apple entitlements
     assert.equal(planAfterReset.body.access_allowed, true);
 });
 
-test('Apple billing fixes: rejects Sandbox, blocks revoked slot reuse, ignores old refund', async () => {
+test(
+    'Apple billing fixes: rejects Sandbox, blocks revoked slot reuse, ignores old refund',
+    async () => {
     const env = enforcedEnv({ BILLING_LAUNCH_AT: new Date(Date.now() - 60_000).toISOString() });
 
     // 1. Sandbox entitlement row does NOT grant Plus / access when Sandbox billing is off.
@@ -971,8 +973,9 @@ test('Apple billing fixes: rejects Sandbox, blocks revoked slot reuse, ignores o
     if (Billing) {
         // Covered directly via Billing unit checks below if Node runs TS directly.
     }
-    const term1End = new Date(Date.now() + 10 * 24 * 60 * 60 * 1000).toISOString().slice(0, 19) + 'Z';
-    const term2End = new Date(Date.now() + 40 * 24 * 60 * 60 * 1000).toISOString().slice(0, 19) + 'Z';
+    const dayMs = 24 * 60 * 60 * 1000;
+    const term1End = new Date(Date.now() + 10 * dayMs).toISOString().slice(0, 19) + 'Z';
+    const term2End = new Date(Date.now() + 40 * dayMs).toISOString().slice(0, 19) + 'Z';
     const signed1 = new Date(Date.now() - 30_000).toISOString().slice(0, 19) + 'Z';
     const signed2 = new Date(Date.now() - 10_000).toISOString().slice(0, 19) + 'Z';
     const refundSigned = new Date().toISOString().slice(0, 19) + 'Z';

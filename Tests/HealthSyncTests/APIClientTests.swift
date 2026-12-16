@@ -1960,47 +1960,33 @@ final class HostedBillingAPITests: XCTestCase {
         XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer hs_ingest_test")
     }
 
-    func testHostedBillingCheckoutRequestEncodesPlanAndReturnURL() throws {
-        let request = try APIClient.makeHostedBillingCheckoutRequest(
+    func testAppleBillingTransactionRequestEncodesSignedTransaction() throws {
+        let request = try APIClient.makeAppleBillingTransactionRequest(
             baseURL: "https://api.healthysync.app",
             token: "hs_ingest_test",
-            plan: .hostedYearly,
-            returnURL: AppState.hostedBillingReturnURL
+            signedTransaction: "header.payload.signature"
         )
         XCTAssertEqual(request.httpMethod, "POST")
         XCTAssertEqual(
             request.url?.absoluteString,
-            "https://api.healthysync.app/api/hosted/billing/checkout"
+            "https://api.healthysync.app/api/billing/apple/transaction"
         )
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer hs_ingest_test")
         let body = try XCTUnwrap(request.httpBody)
         let json = try XCTUnwrap(
             JSONSerialization.jsonObject(with: body) as? [String: String]
         )
-        XCTAssertEqual(json["plan"], "hosted_yearly")
-        XCTAssertEqual(json["return_url"], "healthysync://billing/return")
+        XCTAssertEqual(json["signed_transaction"], "header.payload.signature")
     }
 
-    func testHostedBillingCheckoutStatusAndPortalRequests() throws {
-        let statusRequest = try APIClient.makeHostedBillingCheckoutStatusRequest(
-            baseURL: "https://api.healthysync.app",
-            token: "hs_ingest_test",
-            sessionID: "cks_123"
-        )
-        XCTAssertEqual(statusRequest.httpMethod, "GET")
+    func testHostedBillingPlanAppleProductIDsMatchServerCatalog() {
         XCTAssertEqual(
-            statusRequest.url?.absoluteString,
-            "https://api.healthysync.app/api/hosted/billing/checkout-sessions/cks_123"
+            HostedBillingPlanSlug.hostedMonthly.appleProductID,
+            "com.megabyte0x.HealthSync.hosted.monthly"
         )
-
-        let portalRequest = try APIClient.makeHostedBillingPortalRequest(
-            baseURL: "https://api.healthysync.app",
-            token: "hs_ingest_test",
-            returnURL: AppState.hostedBillingReturnURL
-        )
-        XCTAssertEqual(portalRequest.httpMethod, "POST")
         XCTAssertEqual(
-            portalRequest.url?.absoluteString,
-            "https://api.healthysync.app/api/hosted/billing/portal"
+            HostedBillingPlanSlug.hostedYearly.appleProductID,
+            "com.megabyte0x.HealthSync.hosted.yearly"
         )
     }
 
@@ -2011,6 +1997,7 @@ final class HostedBillingAPITests: XCTestCase {
           "enforcement_mode": "enforce",
           "access_allowed": true,
           "billing_status": "grace",
+          "billing_provider": "none",
           "plan_slug": null,
           "grace_ends_at": "2026-12-27T00:00:00+00:00",
           "current_period_end": null,
@@ -2023,7 +2010,8 @@ final class HostedBillingAPITests: XCTestCase {
               "price_cents": 500,
               "currency": "USD",
               "interval": "month",
-              "display_price": "$5/month"
+              "display_price": "$5/month",
+              "apple_product_id": "com.megabyte0x.HealthSync.hosted.monthly"
             },
             {
               "slug": "hosted_yearly",
@@ -2031,7 +2019,8 @@ final class HostedBillingAPITests: XCTestCase {
               "price_cents": 1500,
               "currency": "USD",
               "interval": "year",
-              "display_price": "$15/year"
+              "display_price": "$15/year",
+              "apple_product_id": "com.megabyte0x.HealthSync.hosted.yearly"
             }
           ]
         }
@@ -2041,10 +2030,19 @@ final class HostedBillingAPITests: XCTestCase {
             from: Data(payload.utf8)
         )
         XCTAssertEqual(decoded.billingStatus, .grace)
+        XCTAssertEqual(decoded.billingProvider, "none")
         XCTAssertTrue(decoded.accessAllowed)
         XCTAssertEqual(decoded.plans.count, 2)
         XCTAssertEqual(decoded.plans[0].priceCents, 500)
+        XCTAssertEqual(
+            decoded.plans[0].appleProductID,
+            "com.megabyte0x.HealthSync.hosted.monthly"
+        )
         XCTAssertEqual(decoded.plans[1].priceCents, 1500)
+        XCTAssertEqual(
+            decoded.plans[1].appleProductID,
+            "com.megabyte0x.HealthSync.hosted.yearly"
+        )
     }
 
     func testPaymentRequiredErrorMessageMentionsPlans() {

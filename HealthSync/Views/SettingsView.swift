@@ -1093,34 +1093,29 @@ struct SettingsView: View {
                     )
                 }
 
-                if billing.hasCustomerPortal {
+                if billing.billingProvider == "apple" && billing.billingStatus == .active {
                     Button {
-                        Task {
-                            if let url = await appState.openHostedBillingPortalURL() {
-                                openURL(url)
-                            }
-                        }
+                        openURL(AppState.appleManageSubscriptionsURL)
                     } label: {
-                        Label("Manage subscription", systemImage: "creditcard")
+                        Label("Manage Apple Subscription", systemImage: "creditcard")
                     }
                     .buttonStyle(SettingsActionButtonStyle(
-                        color: HealthSyncTheme.primaryBlue,
-                        filled: billing.billingStatus == .onHold || billing.billingStatus == .paused
+                        color: HealthSyncTheme.primaryBlue, filled: false
                     ))
                     .disabled(appState.isBillingBusy)
                 }
 
-                if billing.billingStatus == .onHold || billing.billingStatus == .paused {
+                if billing.billingStatus != .active && billing.billingStatus != .pastDue,
+                   billing.enforcementMode == "enforce" || billing.billingStatus == .grace {
+                    hostedPlanSubscribeControls
+                } else {
                     Button {
-                        Task { await appState.reconcileHostedBillingAfterReturn() }
+                        Task { await appState.restoreAppleHostedPurchases() }
                     } label: {
-                        Label("Refresh payment status", systemImage: "arrow.clockwise")
+                        Label("Refresh subscription status", systemImage: "arrow.clockwise")
                     }
                     .buttonStyle(SettingsActionButtonStyle(color: .secondary, filled: false))
                     .disabled(appState.isBillingBusy)
-                } else if billing.billingStatus != .active && billing.billingStatus != .pastDue,
-                          billing.enforcementMode == "enforce" || billing.billingStatus == .grace {
-                    hostedPlanSubscribeControls
                 }
             }
         }
@@ -1143,8 +1138,9 @@ struct SettingsView: View {
             )
         } else if billing.billingStatus == .active {
             let planText = billing.planSlug?.priceLabel ?? "Active"
+            let providerSuffix = billing.billingProvider == "dodo" ? " (Web)" : ""
             SettingsInfoBanner(
-                text: "Hosted storage plan: \(planText).",
+                text: "Hosted storage plan: \(planText)\(providerSuffix).",
                 systemImage: "checkmark.seal.fill",
                 color: HealthSyncTheme.successGreen
             )
@@ -1163,11 +1159,7 @@ struct SettingsView: View {
 
             Button {
                 Task {
-                    if let url = await appState.startHostedBillingCheckout(
-                        plan: selectedHostedPlan
-                    ) {
-                        openURL(url)
-                    }
+                    await appState.purchaseHostedPlanWithAppleIAP(plan: selectedHostedPlan)
                 }
             } label: {
                 Label(
@@ -1182,9 +1174,9 @@ struct SettingsView: View {
             .accessibilityIdentifier("settings-hosted-subscribe-button")
 
             Button {
-                Task { await appState.reconcileHostedBillingAfterReturn() }
+                Task { await appState.restoreAppleHostedPurchases() }
             } label: {
-                Label("Refresh payment status", systemImage: "arrow.clockwise")
+                Label("Restore Purchases", systemImage: "arrow.clockwise")
             }
             .buttonStyle(SettingsActionButtonStyle(color: .secondary, filled: false))
             .disabled(appState.isBillingBusy)

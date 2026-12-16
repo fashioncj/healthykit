@@ -2,6 +2,7 @@ import Foundation
 import CryptoKit
 import BackgroundTasks
 import HealthKit
+import StoreKit
 import SwiftUI
 import UIKit
 
@@ -483,7 +484,6 @@ final class AppState: ObservableObject {
     @Published private(set) var isSavingSettings = false
     @Published private(set) var isTestingConnection = false
     @Published private(set) var hostedBillingStatus: HostedBillingStatusResponse?
-    @Published private(set) var pendingCheckoutSessionID: String?
     @Published private(set) var isBillingBusy = false
     @Published var billingFeedback: HealthActionFeedback?
     /// True while a sync or backfill runs, so the UI offers Stop sync.
@@ -1062,7 +1062,9 @@ final class AppState: ObservableObject {
         return stoppedSync
     }
 
-    static let hostedBillingReturnURL = "healthysync://billing/return"
+    static let appleManageSubscriptionsURL = URL(
+        string: "https://apps.apple.com/account/subscriptions"
+    )!
 
     var isHostedStorageEntitled: Bool {
         hostedBillingStatus?.accessAllowed ?? true
@@ -1087,9 +1089,10 @@ final class AppState: ObservableObject {
         }
     }
 
-    func startHostedBillingCheckout(plan: HostedBillingPlanSlug) async -> URL? {
-        guard !isSyntheticDiagnosticsFixture else { return nil }
-        guard !isBillingBusy else { return nil }
+    @discardableResult
+    func purchaseHostedPlanWithAppleIAP(plan: HostedBillingPlanSlug) async -> Bool {
+        guard !isSyntheticDiagnosticsFixture else { return false }
+        guard !isBillingBusy else { return false }
         isBillingBusy = true
         billingFeedback = nil
         lastError = nil
@@ -1097,95 +1100,102 @@ final class AppState: ObservableObject {
 
         if !hasHostedIngestToken {
             let created = await createHostedStorage()
-            guard created else { return nil }
+            guard created else { return false }
         }
         guard let token = hostedIngestTokenForBilling() else {
             let message = APIClientError.missingToken.userMessage
             lastError = message
             billingFeedback = .failure(message)
-            return nil
+            return false
         }
-        let client = APIClient(session: apiSession, maxAttempts: 1)
+
         do {
-            let response = try await client.createHostedBillingCheckout(
-                baseURL: AppSettings.hostedBackendURL,
-                token: token,
-                plan: plan,
-                returnURL: Self.hostedBillingReturnURL
-            )
-            guard let url = URL(string: response.checkoutURL) else {
-                throw APIClientError.invalidResponse
+            let products = try await Product.products(for: [plan.appleProductID])
+            guard let product = products.first else {
+                let message = "App Store plan \(plan.priceLabel) is not available yet."
+                lastError = message
+                billingFeedback = .failure(message)
+                return false
             }
-            pendingCheckoutSessionID = response.sessionID
-            return url
+            let purchaseResult = try await product.purchase()
+            return try await handleApplePurchaseResult(purchaseResult, token: token)
         } catch {
             let message = error.localizedDescription
             lastError = message
             billingFeedback = .failure(message)
-            return nil
+            return false
+        }
+    }
+
+    private func handleApplePurchaseResult(
+        _ result: Product.PurchaseResult,
+        token: String
+    ) async throws -> Bool {
+        switch result {
+        case .success(let verification):
+            guard case .verified(let transaction) = verification else {
+                let message = "Apple could not verify this purchase."
+                lastError = message
+                billingFeedback = .failure(message)
+                return false
+            }
+            let client = APIClient(session: apiSession, maxAttempts: 1)
+            _ = try await client.submitAppleBillingTransaction(
+                baseURL: AppSettings.hostedBackendURL,
+                token: token,
+                signedTransaction: verification.jwsRepresentation
+            )
+            await transaction.finish()
+            if let status = await refreshHostedBillingStatus() {
+                updateBillingFeedback(for: status)
+                return status.accessAllowed
+            }
+            return false
+        case .userCancelled:
+            billingFeedback = HealthActionFeedback(kind: .info, message: "Purchase cancelled.")
+            return false
+        case .pending:
+            billingFeedback = HealthActionFeedback(
+                kind: .info,
+                message: "Purchase is pending approval. Tap Restore Purchases once approved."
+            )
+            return false
+        @unknown default:
+            return false
         }
     }
 
     @discardableResult
-    func reconcileHostedBillingAfterReturn() async -> Bool {
+    func restoreAppleHostedPurchases() async -> Bool {
         guard !isSyntheticDiagnosticsFixture else { return false }
+        guard !isBillingBusy else { return false }
         guard let token = hostedIngestTokenForBilling() else { return false }
         isBillingBusy = true
+        billingFeedback = nil
+        lastError = nil
         defer { isBillingBusy = false }
 
-        let client = APIClient(session: apiSession, maxAttempts: 1)
-        if let sessionID = pendingCheckoutSessionID {
-            do {
-                let status = try await client.fetchHostedBillingCheckoutStatus(
-                    baseURL: AppSettings.hostedBackendURL, token: token, sessionID: sessionID
+        do {
+            try await AppStore.sync()
+            let client = APIClient(session: apiSession, maxAttempts: 1)
+            for await result in Transaction.currentEntitlements {
+                guard case .verified(let transaction) = result,
+                      HostedBillingPlanSlug.allAppleProductIDs.contains(transaction.productID)
+                else { continue }
+                _ = try? await client.submitAppleBillingTransaction(
+                    baseURL: AppSettings.hostedBackendURL,
+                    token: token,
+                    signedTransaction: result.jwsRepresentation
                 )
-                hostedBillingStatus = status.billing
-                if status.billing.accessAllowed
-                    || status.sessionStatus == "failed"
-                    || status.sessionStatus == "expired" {
-                    pendingCheckoutSessionID = nil
-                }
-                updateBillingFeedback(for: status.billing)
-                return status.billing.accessAllowed
-            } catch {
-                // Fall back to a direct status read if session reconciliation is transient.
             }
+        } catch {
+            // Still check unified server status (which may already be active via web Dodo).
         }
         if let status = await refreshHostedBillingStatus() {
-            if status.accessAllowed { pendingCheckoutSessionID = nil }
             updateBillingFeedback(for: status)
             return status.accessAllowed
         }
         return false
-    }
-
-    func openHostedBillingPortalURL() async -> URL? {
-        guard !isSyntheticDiagnosticsFixture else { return nil }
-        guard !isBillingBusy else { return nil }
-        guard let token = hostedIngestTokenForBilling() else { return nil }
-        isBillingBusy = true
-        billingFeedback = nil
-        defer { isBillingBusy = false }
-
-        let client = APIClient(session: apiSession, maxAttempts: 1)
-        do {
-            let response = try await client.createHostedBillingPortal(
-                baseURL: AppSettings.hostedBackendURL,
-                token: token,
-                returnURL: Self.hostedBillingReturnURL
-            )
-            return URL(string: response.url)
-        } catch {
-            billingFeedback = .failure(error.localizedDescription)
-            return nil
-        }
-    }
-
-    func handleIncomingURL(_ url: URL) async {
-        guard url.scheme?.lowercased() == "healthysync",
-              url.host?.lowercased() == "billing" else { return }
-        // Never grant access from return_url query parameters; reconcile server-side.
-        await reconcileHostedBillingAfterReturn()
     }
 
     private func hostedIngestTokenForBilling() -> String? {
@@ -1200,10 +1210,10 @@ final class AppState: ObservableObject {
                 kind: .success,
                 message: "Hosted storage subscription is active."
             )
-        } else if pendingCheckoutSessionID != nil {
+        } else {
             billingFeedback = HealthActionFeedback(
                 kind: .info,
-                message: "Payment is still confirming. Tap Refresh status in a moment."
+                message: "No active hosted storage subscription found yet."
             )
         }
     }
@@ -1914,11 +1924,7 @@ final class AppState: ObservableObject {
         let appStateAtEntry = diagnosticsAppState
         await bootstrap()
         if settings.storageMode == .hostedHealthSync && hasHostedIngestToken {
-            if pendingCheckoutSessionID != nil {
-                await reconcileHostedBillingAfterReturn()
-            } else {
-                await refreshHostedBillingStatus()
-            }
+            await refreshHostedBillingStatus()
         }
         updateAutomaticSyncScheduling()
         let diagnostic = await beginSyncDiagnostic(

@@ -93,9 +93,6 @@ struct ContentRootView: View {
                     .background(.regularMaterial)
             }
         }
-        .onOpenURL { url in
-            Task { await appState.handleIncomingURL(url) }
-        }
         .onChange(of: scenePhase, initial: true) { _, newPhase in
             appState.setScenePhase(newPhase)
             switch newPhase {

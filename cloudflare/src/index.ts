@@ -178,56 +178,62 @@ async function serviceReady(request: Request, env: WorkerEnv, store: Store,
     return { request, env, store, directory, billing, secret: env.TOKEN_HASH_SECRET, base };
 }
 
-async function routeResult(service: Service, url: URL, state: RequestState) {
+async function routePost(service: Service, path: string, state: RequestState) {
     const { request, env, store } = service;
+    if (path === '/api/billing/apple/transaction') {
+        state.route = 'billing_transaction';
+        return billingTransaction(service);
+    }
+    if (path === '/api/billing/apple/notifications') {
+        state.route = 'billing_notification';
+        return billingNotification(service);
+    }
+    if (path === '/api/hosted/workspaces') {
+        state.route = 'provision';
+        const address = request.headers.get('CF-Connecting-IP') || 'unknown';
+        await admit(env.PROVISION_LIMITER, address);
+        return create(service, await jsonBody(request));
+    }
+    if (path === '/api/hosted/workspaces/reset') {
+        state.route = 'reset';
+        const auth = await authenticate(service, 'ingest');
+        return create(service, await jsonBody(request), auth);
+    }
+    if (path === '/api/hosted/agent-token') {
+        state.route = 'rotate';
+        return rotate(service);
+    }
+    if (path === '/api/hosted/billing/checkout') {
+        state.route = 'billing_checkout';
+        return billingCheckout(service, await jsonBody(request));
+    }
+    if (path === '/api/hosted/billing/portal') {
+        state.route = 'billing_portal';
+        return billingPortal(service, await jsonBody(request));
+    }
+    if (path === '/api/webhooks/dodo') {
+        state.route = 'dodo_webhook';
+        return dodoWebhook(service);
+    }
+    if (path === '/api/apple-health/sync') {
+        state.route = 'ingest';
+        const auth = await authenticate(service, 'ingest');
+        await requireHostedEntitlement(service, auth);
+        const free = env.PAYWALL_STATE === 'enforced' &&
+            (await resolvePlan(service, auth)).state === 'free';
+        const window = free ? timestamp(new Date(Date.now() - historyDays * dayMs)
+            .toISOString()) : undefined;
+        return store.ingest(auth, await jsonBody(request), request.headers.get('X-App-Version'),
+            window);
+    }
+    return routeNotFound;
+}
+
+async function routeResult(service: Service, url: URL, state: RequestState) {
+    const { request, env } = service;
     const path = url.pathname;
     if (request.method === 'POST') {
-        if (path === '/api/billing/apple/transaction') {
-            state.route = 'billing_transaction';
-            return billingTransaction(service);
-        }
-        if (path === '/api/billing/apple/notifications') {
-            state.route = 'billing_notification';
-            return billingNotification(service);
-        }
-        if (path === '/api/hosted/workspaces') {
-            state.route = 'provision';
-            const address = request.headers.get('CF-Connecting-IP') || 'unknown';
-            await admit(env.PROVISION_LIMITER, address);
-            return create(service, await jsonBody(request));
-        }
-        if (path === '/api/hosted/workspaces/reset') {
-            state.route = 'reset';
-            const auth = await authenticate(service, 'ingest');
-            return create(service, await jsonBody(request), auth);
-        }
-        if (path === '/api/hosted/agent-token') {
-            state.route = 'rotate';
-            return rotate(service);
-        }
-        if (path === '/api/hosted/billing/checkout') {
-            state.route = 'billing_checkout';
-            return billingCheckout(service, await jsonBody(request));
-        }
-        if (path === '/api/hosted/billing/portal') {
-            state.route = 'billing_portal';
-            return billingPortal(service, await jsonBody(request));
-        }
-        if (path === '/api/webhooks/dodo') {
-            state.route = 'dodo_webhook';
-            return dodoWebhook(service);
-        }
-        if (path === '/api/apple-health/sync') {
-            state.route = 'ingest';
-            const auth = await authenticate(service, 'ingest');
-            await requireHostedEntitlement(service, auth);
-            const free = env.PAYWALL_STATE === 'enforced' &&
-                (await resolvePlan(service, auth)).state === 'free';
-            const window = free ? timestamp(new Date(Date.now() - historyDays * dayMs)
-                .toISOString()) : undefined;
-            return store.ingest(auth, await jsonBody(request), request.headers.get('X-App-Version'),
-                window);
-        }
+        return routePost(service, path, state);
     }
     if (request.method === 'GET') {
         if (path === '/api/app/config') {

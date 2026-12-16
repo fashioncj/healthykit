@@ -140,6 +140,20 @@ enum HostedBillingPlanSlug: String, CaseIterable, Codable, Identifiable, Equatab
         case .hostedYearly: "Save 75% vs monthly"
         }
     }
+
+    var appleProductID: String {
+        switch self {
+        case .hostedMonthly: "com.megabyte0x.HealthSync.hosted.monthly"
+        case .hostedYearly: "com.megabyte0x.HealthSync.hosted.yearly"
+        }
+    }
+
+    static let allAppleProductIDs: Set<String> = [
+        "com.megabyte0x.HealthSync.hosted.monthly",
+        "com.megabyte0x.HealthSync.hosted.yearly",
+        "com.megabyte0x.HealthSync.plus.yearly",
+        "com.megabyte0x.HealthSync.plus.lifetime",
+    ]
 }
 
 enum HostedBillingStatusValue: String, Codable, Equatable {
@@ -160,6 +174,7 @@ struct HostedBillingPlan: Codable, Equatable, Identifiable {
     let currency: String
     let interval: String
     let displayPrice: String
+    let appleProductID: String?
 
     var id: String { slug.rawValue }
 
@@ -170,6 +185,7 @@ struct HostedBillingPlan: Codable, Equatable, Identifiable {
         case currency
         case interval
         case displayPrice = "display_price"
+        case appleProductID = "apple_product_id"
     }
 }
 
@@ -178,6 +194,7 @@ struct HostedBillingStatusResponse: Codable, Equatable {
     let enforcementMode: String
     let accessAllowed: Bool
     let billingStatus: HostedBillingStatusValue
+    let billingProvider: String?
     let planSlug: HostedBillingPlanSlug?
     let graceEndsAt: String?
     let currentPeriodEnd: String?
@@ -190,6 +207,7 @@ struct HostedBillingStatusResponse: Codable, Equatable {
         case enforcementMode = "enforcement_mode"
         case accessAllowed = "access_allowed"
         case billingStatus = "billing_status"
+        case billingProvider = "billing_provider"
         case planSlug = "plan_slug"
         case graceEndsAt = "grace_ends_at"
         case currentPeriodEnd = "current_period_end"
@@ -199,54 +217,24 @@ struct HostedBillingStatusResponse: Codable, Equatable {
     }
 }
 
-struct HostedBillingCheckoutRequest: Codable {
-    let plan: HostedBillingPlanSlug
-    let returnURL: String
+struct AppleBillingTransactionRequest: Codable {
+    let signedTransaction: String
 
     private enum CodingKeys: String, CodingKey {
-        case plan
-        case returnURL = "return_url"
+        case signedTransaction = "signed_transaction"
     }
 }
 
-struct HostedBillingCheckoutResponse: Codable, Equatable {
-    let sessionID: String
-    let checkoutURL: String
-    let plan: HostedBillingPlanSlug
+struct AppleHostedPlanResponse: Codable, Equatable {
+    let state: String
+    let paywallState: String
+    let plusExpiresAt: String?
 
     private enum CodingKeys: String, CodingKey {
-        case sessionID = "session_id"
-        case checkoutURL = "checkout_url"
-        case plan
+        case state
+        case paywallState = "paywall_state"
+        case plusExpiresAt = "plus_expires_at"
     }
-}
-
-struct HostedBillingCheckoutSessionStatusResponse: Codable, Equatable {
-    let sessionID: String
-    let planSlug: HostedBillingPlanSlug
-    let paymentStatus: String?
-    let sessionStatus: String
-    let billing: HostedBillingStatusResponse
-
-    private enum CodingKeys: String, CodingKey {
-        case sessionID = "session_id"
-        case planSlug = "plan_slug"
-        case paymentStatus = "payment_status"
-        case sessionStatus = "session_status"
-        case billing
-    }
-}
-
-struct HostedBillingPortalRequest: Codable {
-    let returnURL: String
-
-    private enum CodingKeys: String, CodingKey {
-        case returnURL = "return_url"
-    }
-}
-
-struct HostedBillingPortalResponse: Codable, Equatable {
-    let url: String
 }
 
 protocol SyncUploading {
@@ -438,64 +426,22 @@ final class APIClient: SyncUploading, WorkoutRouteUploading {
         return request
     }
 
-    static func makeHostedBillingCheckoutRequest(
-        baseURL: String, token: String, plan: HostedBillingPlanSlug, returnURL: String
+    static func makeAppleBillingTransactionRequest(
+        baseURL: String, token: String, signedTransaction: String
     ) throws -> URLRequest {
         let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedToken.isEmpty else { throw APIClientError.missingToken }
         let endpoint = try validatedRootURL(from: baseURL)
             .appendingPathComponent("api")
-            .appendingPathComponent("hosted")
             .appendingPathComponent("billing")
-            .appendingPathComponent("checkout")
+            .appendingPathComponent("apple")
+            .appendingPathComponent("transaction")
 
         var request = postRequest(url: endpoint, timeoutSeconds: hostedRequestTimeoutSeconds)
         request.setValue("Bearer \(trimmedToken)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try hostedRequestEncoder().encode(
-            HostedBillingCheckoutRequest(plan: plan, returnURL: returnURL)
-        )
-        return request
-    }
-
-    static func makeHostedBillingCheckoutStatusRequest(
-        baseURL: String, token: String, sessionID: String
-    ) throws -> URLRequest {
-        let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedToken.isEmpty else { throw APIClientError.missingToken }
-        let endpoint = try validatedRootURL(from: baseURL)
-            .appendingPathComponent("api")
-            .appendingPathComponent("hosted")
-            .appendingPathComponent("billing")
-            .appendingPathComponent("checkout-sessions")
-            .appendingPathComponent(sessionID)
-
-        var request = URLRequest(
-            url: endpoint,
-            cachePolicy: .useProtocolCachePolicy,
-            timeoutInterval: hostedRequestTimeoutSeconds
-        )
-        request.httpMethod = "GET"
-        request.setValue("Bearer \(trimmedToken)", forHTTPHeaderField: "Authorization")
-        return request
-    }
-
-    static func makeHostedBillingPortalRequest(
-        baseURL: String, token: String, returnURL: String
-    ) throws -> URLRequest {
-        let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedToken.isEmpty else { throw APIClientError.missingToken }
-        let endpoint = try validatedRootURL(from: baseURL)
-            .appendingPathComponent("api")
-            .appendingPathComponent("hosted")
-            .appendingPathComponent("billing")
-            .appendingPathComponent("portal")
-
-        var request = postRequest(url: endpoint, timeoutSeconds: hostedRequestTimeoutSeconds)
-        request.setValue("Bearer \(trimmedToken)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try hostedRequestEncoder().encode(
-            HostedBillingPortalRequest(returnURL: returnURL)
+            AppleBillingTransactionRequest(signedTransaction: signedTransaction)
         )
         return request
     }
@@ -710,33 +656,13 @@ final class APIClient: SyncUploading, WorkoutRouteUploading {
         return try await hostedResponse(HostedBillingStatusResponse.self, for: request)
     }
 
-    func createHostedBillingCheckout(
-        baseURL: String, token: String, plan: HostedBillingPlanSlug, returnURL: String
-    ) async throws -> HostedBillingCheckoutResponse {
-        let request = try Self.makeHostedBillingCheckoutRequest(
-            baseURL: baseURL, token: token, plan: plan, returnURL: returnURL
+    func submitAppleBillingTransaction(
+        baseURL: String, token: String, signedTransaction: String
+    ) async throws -> AppleHostedPlanResponse {
+        let request = try Self.makeAppleBillingTransactionRequest(
+            baseURL: baseURL, token: token, signedTransaction: signedTransaction
         )
-        return try await hostedResponse(HostedBillingCheckoutResponse.self, for: request)
-    }
-
-    func fetchHostedBillingCheckoutStatus(
-        baseURL: String, token: String, sessionID: String
-    ) async throws -> HostedBillingCheckoutSessionStatusResponse {
-        let request = try Self.makeHostedBillingCheckoutStatusRequest(
-            baseURL: baseURL, token: token, sessionID: sessionID
-        )
-        return try await hostedResponse(
-            HostedBillingCheckoutSessionStatusResponse.self, for: request
-        )
-    }
-
-    func createHostedBillingPortal(
-        baseURL: String, token: String, returnURL: String
-    ) async throws -> HostedBillingPortalResponse {
-        let request = try Self.makeHostedBillingPortalRequest(
-            baseURL: baseURL, token: token, returnURL: returnURL
-        )
-        return try await hostedResponse(HostedBillingPortalResponse.self, for: request)
+        return try await hostedResponse(AppleHostedPlanResponse.self, for: request)
     }
 
     /// Sends one hosted workspace request once, without retries, and decodes the response. A
