@@ -160,7 +160,6 @@ export class Billing {
     async resolveWebhookBillingId(
         metadataId: string | null,
         subscriptionId: string | null,
-        customerId: string | null,
     ): Promise<string | null> {
         if (metadataId) {
             const direct = await this.db.prepare(
@@ -182,15 +181,6 @@ export class Billing {
             ).bind(subscriptionId).first<{ billing_id: string }>();
             if (bySub) {
                 return bySub.billing_id;
-            }
-        }
-        if (customerId) {
-            const byCust = await this.db.prepare(
-                'SELECT billing_id FROM dodo_subscriptions WHERE dodo_customer_id=? ' +
-                'ORDER BY updated_at DESC LIMIT 1',
-            ).bind(customerId).first<{ billing_id: string }>();
-            if (byCust) {
-                return byCust.billing_id;
             }
         }
         return null;

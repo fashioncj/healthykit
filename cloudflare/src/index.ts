@@ -757,7 +757,6 @@ async function dodoWebhook(service: Service) {
     const billingId = await service.billing.resolveWebhookBillingId(
         fields.metadataBillingId,
         fields.subscriptionId,
-        fields.customerId,
     );
     const dodoRow: DodoSubscriptionRow | null = billingId
         ? {
