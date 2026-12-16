@@ -225,10 +225,10 @@ test('disabled enforcement preserves hosted behavior and exposes $5/mo and $15/y
     assert.equal(status.body.enforcement_mode, 'disabled');
     assert.equal(status.body.access_allowed, true);
     assert.deepEqual(
-        status.body.plans.map((p) => [p.slug, p.price_cents, p.interval]),
+        status.body.plans.map((p) => [p.slug, p.price_cents, p.interval, p.apple_product_id]),
         [
-            ['hosted_monthly', 500, 'month'],
-            ['hosted_yearly', 1500, 'year'],
+            ['hosted_monthly', 500, 'month', 'monthly'],
+            ['hosted_yearly', 1500, 'year', 'yearly_hosted_storage'],
         ],
     );
     const ingest = await call('/api/apple-health/sync', {
@@ -909,7 +909,7 @@ test('preserves /api/app/config, /api/hosted/plan, and legacy Apple entitlements
         '(original_transaction_id,workspace_id,product_id,environment,expires_at,' +
         'revoked_at,signed_at,updated_at) VALUES (?,?,?,?,?,NULL,?,?)',
     ).bind(
-        'orig_tx_1', ws.workspace_id, 'com.megabyte0x.HealthSync.hosted.yearly',
+        'orig_tx_1', ws.workspace_id, 'yearly_hosted_storage',
         'Production', future, future, future,
     ).run();
 
@@ -956,7 +956,7 @@ test(
         '(original_transaction_id,workspace_id,product_id,environment,expires_at,' +
         'revoked_at,signed_at,updated_at) VALUES (?,?,?,?,?,NULL,?,?)',
     ).bind(
-        'orig_sandbox_1', sandboxWs.workspace_id, 'com.megabyte0x.HealthSync.hosted.yearly',
+        'orig_sandbox_1', sandboxWs.workspace_id, 'yearly_hosted_storage',
         'Sandbox', future, future, future,
     ).run();
     const sandboxPlan = await call('/api/hosted/plan', {
@@ -989,7 +989,7 @@ test(
         '(original_transaction_id,workspace_id,product_id,environment,expires_at,' +
         'revoked_at,signed_at,updated_at) VALUES (?,?,?,?,?,?,?,?)',
     ).bind(
-        'orig_revoked_1', ws1.workspace_id, 'com.megabyte0x.HealthSync.hosted.monthly',
+        'orig_revoked_1', ws1.workspace_id, 'monthly',
         'Production', term1End, refundSigned, refundSigned, refundSigned,
     ).run();
     const revokedCheck = await directoryDb.prepare(
@@ -1004,7 +1004,7 @@ test(
         '(original_transaction_id,workspace_id,product_id,environment,expires_at,' +
         'revoked_at,signed_at,updated_at) VALUES (?,?,?,?,?,NULL,?,?)',
     ).bind(
-        'orig_renewed_1', ws2.workspace_id, 'com.megabyte0x.HealthSync.hosted.monthly',
+        'orig_renewed_1', ws2.workspace_id, 'monthly',
         'Production', term2End, signed2, signed2,
     ).run();
     await directoryDb.prepare(

@@ -59,7 +59,7 @@ const billingFixtures = {
                         return {
                             ...purchased,
                             originalTransactionId: 'synthetic-term-sub',
-                            productId: 'com.megabyte0x.HealthSync.hosted.monthly',
+                            productId: 'monthly',
                             signedDate: purchased.signedDate + 1000,
                             expiresDate: Date.now() + 5 * 86400000,
                         };
@@ -68,7 +68,7 @@ const billingFixtures = {
                         return {
                             ...purchased,
                             originalTransactionId: 'synthetic-term-sub',
-                            productId: 'com.megabyte0x.HealthSync.hosted.monthly',
+                            productId: 'yearly_hosted_storage',
                             signedDate: purchased.signedDate + 2000,
                             expiresDate: Date.now() + 35 * 86400000,
                         };
@@ -77,7 +77,7 @@ const billingFixtures = {
                         return {
                             ...purchased,
                             originalTransactionId: 'synthetic-term-sub',
-                            productId: 'com.megabyte0x.HealthSync.hosted.monthly',
+                            productId: 'monthly',
                             signedDate: purchased.signedDate + 9000,
                             expiresDate: Date.now() + 5 * 86400000,
                             revocationDate: purchased.signedDate + 9000,

@@ -1982,11 +1982,11 @@ final class HostedBillingAPITests: XCTestCase {
     func testHostedBillingPlanAppleProductIDsMatchServerCatalog() {
         XCTAssertEqual(
             HostedBillingPlanSlug.hostedMonthly.appleProductID,
-            "com.megabyte0x.HealthSync.hosted.monthly"
+            "monthly"
         )
         XCTAssertEqual(
             HostedBillingPlanSlug.hostedYearly.appleProductID,
-            "com.megabyte0x.HealthSync.hosted.yearly"
+            "yearly_hosted_storage"
         )
     }
 
@@ -2011,7 +2011,7 @@ final class HostedBillingAPITests: XCTestCase {
               "currency": "USD",
               "interval": "month",
               "display_price": "$5/month",
-              "apple_product_id": "com.megabyte0x.HealthSync.hosted.monthly"
+              "apple_product_id": "monthly"
             },
             {
               "slug": "hosted_yearly",
@@ -2020,7 +2020,7 @@ final class HostedBillingAPITests: XCTestCase {
               "currency": "USD",
               "interval": "year",
               "display_price": "$15/year",
-              "apple_product_id": "com.megabyte0x.HealthSync.hosted.yearly"
+              "apple_product_id": "yearly_hosted_storage"
             }
           ]
         }
@@ -2036,12 +2036,12 @@ final class HostedBillingAPITests: XCTestCase {
         XCTAssertEqual(decoded.plans[0].priceCents, 500)
         XCTAssertEqual(
             decoded.plans[0].appleProductID,
-            "com.megabyte0x.HealthSync.hosted.monthly"
+            "monthly"
         )
         XCTAssertEqual(decoded.plans[1].priceCents, 1500)
         XCTAssertEqual(
             decoded.plans[1].appleProductID,
-            "com.megabyte0x.HealthSync.hosted.yearly"
+            "yearly_hosted_storage"
         )
     }
 

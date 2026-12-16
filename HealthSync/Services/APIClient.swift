@@ -143,17 +143,15 @@ enum HostedBillingPlanSlug: String, CaseIterable, Codable, Identifiable, Equatab
 
     var appleProductID: String {
         switch self {
-        case .hostedMonthly: "com.megabyte0x.HealthSync.hosted.monthly"
-        case .hostedYearly: "com.megabyte0x.HealthSync.hosted.yearly"
+        case .hostedMonthly: "monthly"
+        case .hostedYearly: "yearly_hosted_storage"
         }
     }
 
-    static let allAppleProductIDs: Set<String> = [
-        "com.megabyte0x.HealthSync.hosted.monthly",
-        "com.megabyte0x.HealthSync.hosted.yearly",
+    static let allAppleProductIDs = Set(allCases.map(\.appleProductID)).union([
         "com.megabyte0x.HealthSync.plus.yearly",
         "com.megabyte0x.HealthSync.plus.lifetime",
-    ]
+    ])
 }
 
 enum HostedBillingStatusValue: String, Codable, Equatable {

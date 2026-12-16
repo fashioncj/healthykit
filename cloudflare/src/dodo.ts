@@ -65,7 +65,7 @@ export const HOSTED_PLANS = [
         currency: 'USD',
         interval: 'month' as const,
         display_price: '$5/month',
-        apple_product_id: 'com.megabyte0x.HealthSync.hosted.monthly',
+        apple_product_id: 'monthly',
     },
     {
         slug: 'hosted_yearly' as const,
@@ -74,7 +74,7 @@ export const HOSTED_PLANS = [
         currency: 'USD',
         interval: 'year' as const,
         display_price: '$15/year',
-        apple_product_id: 'com.megabyte0x.HealthSync.hosted.yearly',
+        apple_product_id: 'yearly_hosted_storage',
     },
 ] as const;
 

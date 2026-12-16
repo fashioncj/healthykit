@@ -108,6 +108,7 @@
 		DC0000000000000000000004 /* DeviceCheckConsentUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceCheckConsentUITests.swift; sourceTree = "<group>"; };
 		DC0000000000000000000006 /* DeviceCheckShortcutsUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceCheckShortcutsUITests.swift; sourceTree = "<group>"; };
 		11000000000000000000011C /* AppIntents.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AppIntents.framework; path = System/Library/Frameworks/AppIntents.framework; sourceTree = SDKROOT; };
+		11000000000000000000011D /* HostedStorage.storekit */ = {isa = PBXFileReference; lastKnownFileType = text; path = HostedStorage.storekit; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -143,6 +144,7 @@
 			isa = PBXGroup;
 			children = (
 				110000000000000000000802 /* HealthSync */,
+				11000000000000000000011D /* HostedStorage.storekit */,
 				110000000000000000000803 /* Tests */,
 				110000000000000000000809 /* Frameworks */,
 				110000000000000000000804 /* Products */,

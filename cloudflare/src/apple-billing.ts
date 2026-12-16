@@ -1,11 +1,11 @@
+import { HOSTED_PLANS } from './dodo';
 import { HttpError, type Row } from './store';
 
 const appleRootSha256 = '63343abfb89a6a03ebb57e9b3f5fa7be7c4f5c756f3017b3a8c488c3653e9179';
 const bundleId = 'com.megabyte0x.HealthSync';
 const lifetimeProduct = bundleId + '.plus.lifetime';
 const products = [
-    bundleId + '.hosted.monthly',
-    bundleId + '.hosted.yearly',
+    ...HOSTED_PLANS.map(plan => plan.apple_product_id),
     bundleId + '.plus.yearly',
     lifetimeProduct,
 ];
