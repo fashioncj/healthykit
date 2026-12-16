@@ -1,5 +1,20 @@
 import { assert } from './assert';
 import {
+    billingEnforcementMode,
+    createDodoClient,
+    evaluateEntitlement,
+    extractWebhookSubscriptionFields,
+    grandfatheredGraceEnd,
+    isPlanSlug,
+    isSubscriptionWebhookType,
+    mapCheckoutPaymentStatus,
+    productIdForPlan,
+    validatedReturnUrl,
+    webhookMaxBytes,
+    type BillingEnv,
+    type WorkspaceBillingRow,
+} from './billing';
+import {
     Store, HttpError, capacity, now, record, type Auth, type Kind, type Row, type Table,
 } from './store';
 
@@ -7,10 +22,11 @@ import {
 // failure becomes a JSON { detail } body: an HttpError keeps its status and message, while any
 // other error, including an AssertionError, becomes a 500 that leaks no state.
 
-type WorkerEnv = {
+type WorkerEnv = BillingEnv & {
     DB: D1Database;
     PROVISION_LIMITER: RateLimit;
     TOKEN_LIMITER: RateLimit;
+    USAGE?: AnalyticsEngineDataset;
     TOKEN_HASH_SECRET?: string;
     HOSTED_PUBLIC_BASE_URL?: string;
     MIGRATION_STATE?: string;
@@ -69,7 +85,10 @@ export default {
             const status = error instanceof HttpError ? error.status : 500;
             console.error('healthsync_request_failed', { route: state.route, status });
             const detail = error instanceof HttpError ? error.message : 'Internal server error';
-            return json({ detail }, status);
+            const body = error instanceof HttpError && error.extra
+                ? { detail, ...error.extra }
+                : { detail };
+            return json(body, status);
         }
     },
 };
@@ -155,14 +174,48 @@ async function routeResult(service: Service, url: URL, state: RequestState) {
             state.route = 'rotate';
             return rotate(service);
         }
+        if (path === '/api/hosted/billing/checkout') {
+            state.route = 'billing_checkout';
+            return billingCheckout(service, await jsonBody(request));
+        }
+        if (path === '/api/hosted/billing/portal') {
+            state.route = 'billing_portal';
+            return billingPortal(service, await jsonBody(request));
+        }
+        if (path === '/api/webhooks/dodo') {
+            state.route = 'dodo_webhook';
+            return dodoWebhook(service);
+        }
         if (path === '/api/apple-health/sync') {
             state.route = 'ingest';
             const auth = await authenticate(service, 'ingest');
+            await requireHostedEntitlement(service, auth);
             const appVersion = request.headers.get('X-App-Version');
             return store.ingest(auth, await jsonBody(request), appVersion);
         }
     }
     if (request.method === 'GET') {
+        if (path === '/api/app/config') {
+            state.route = 'config';
+            return appConfig(service.env);
+        }
+        if (path === '/api/hosted/plan') {
+            state.route = 'plan';
+            return hostedPlan(service);
+        }
+        if (path === '/api/hosted/billing/status') {
+            state.route = 'billing_status';
+            return billingStatus(service);
+        }
+        if (path.startsWith('/api/hosted/billing/checkout-sessions/')) {
+            const sessionId = decodeURIComponent(
+                path.slice('/api/hosted/billing/checkout-sessions/'.length),
+            ).trim();
+            if (sessionId && !sessionId.includes('/')) {
+                state.route = 'billing_checkout_status';
+                return billingCheckoutStatus(service, sessionId);
+            }
+        }
         if (agentPaths.includes(path)) {
             state.route = path.split('/').at(-1)!;
             return agent(service, url, state.route);
@@ -173,6 +226,7 @@ async function routeResult(service: Service, url: URL, state: RequestState) {
 
 async function rotate(service: Service) {
     const auth = await authenticate(service, 'ingest');
+    await requireHostedEntitlement(service, auth);
     const agent_token = randomToken('hs_agent');
     await service.store.rotate(auth, {
         id: randomToken('tok'),
@@ -191,6 +245,7 @@ async function rotate(service: Service) {
 async function agent(service: Service, url: URL, route: string) {
     const { store } = service;
     const auth = await authenticate(service, 'agent_read');
+    await requireHostedEntitlement(service, auth);
     let result: Row;
     if (route === 'health-data') {
         result = await agentHealthData(store, auth, url);
@@ -243,7 +298,8 @@ async function authenticate(service: Service, kind: Kind): Promise<Auth> {
     return auth;
 }
 
-// Creates a workspace with fresh tokens. A reset replaces the authenticated workspace.
+// Creates a workspace with fresh tokens. A reset replaces the authenticated workspace while
+// preserving any active billing entitlement or remaining grandfathered grace period.
 async function create(service: Service, payload: Row, oldAuth?: Auth) {
     const at = now();
     const workspace_id = randomToken('wk');
@@ -259,7 +315,33 @@ async function create(service: Service, payload: Row, oldAuth?: Auth) {
     })));
     assert(tokens.length === kinds.length, 'Each token kind is provisioned');
     const label = typeof payload.label === 'string' ? payload.label : null;
-    await service.store.provision({ id: workspace_id, created_at: at, label }, tokens, oldAuth);
+    let preservedGraceEndsAt: string | null = null;
+    if (oldAuth) {
+        const previous = await service.store.workspaceBillingContext(oldAuth.workspaceId);
+        if (!previous.billing) {
+            preservedGraceEndsAt = grandfatheredGraceEnd(previous.createdAt, service.env);
+        }
+    }
+    const initialBilling = !oldAuth && billingEnforcementMode(service.env) === 'enforce'
+        ? {
+            workspace_id,
+            billing_status: 'unpaid',
+            plan_slug: null,
+            dodo_customer_id: null,
+            dodo_subscription_id: null,
+            dodo_product_id: null,
+            grace_ends_at: null,
+            current_period_end: null,
+            cancel_at_period_end: 0,
+            updated_at: at,
+        }
+        : null;
+    await service.store.provision(
+        { id: workspace_id, created_at: at, label },
+        tokens,
+        oldAuth,
+        { initialBilling, preservedGraceEndsAt },
+    );
     return {
         workspace_id,
         backend_url: service.base,
@@ -267,6 +349,273 @@ async function create(service: Service, payload: Row, oldAuth?: Auth) {
         agent_endpoint: service.base + agentEndpointPath,
         agent_token,
     };
+}
+
+async function entitlementForWorkspace(service: Service, workspaceId: string) {
+    const context = await service.store.workspaceBillingContext(workspaceId);
+    return evaluateEntitlement(
+        workspaceId,
+        context.createdAt,
+        context.billing as WorkspaceBillingRow | null,
+        service.env,
+        context.appleEntitlement,
+    );
+}
+
+function appConfig(env: WorkerEnv) {
+    const minimum = env.MINIMUM_APP_VERSION ?? '1.0';
+    return {
+        minimum_version: minimum,
+        latest_version: env.LATEST_APP_VERSION ?? minimum,
+        app_store_url: 'https://apps.apple.com/app/id6776575569',
+    };
+}
+
+async function hostedPlan(service: Service) {
+    const auth = await authenticate(service, 'ingest');
+    const decision = await entitlementForWorkspace(service, auth.workspaceId);
+    const state = decision.billing_status === 'active' || decision.billing_status === 'past_due'
+        ? 'plus'
+        : decision.billing_status === 'grace'
+            ? 'grace'
+            : 'free';
+    return {
+        workspace_id: auth.workspaceId,
+        state,
+        paywall_enforced: decision.enforcement_mode === 'enforce',
+        billing_status: decision.billing_status,
+        billing_provider: decision.billing_provider,
+        access_allowed: decision.access_allowed,
+        grace_ends_at: decision.grace_ends_at,
+        plus_expires_at: decision.current_period_end,
+        plans: decision.plans,
+    };
+}
+
+async function requireHostedEntitlement(service: Service, auth: Auth) {
+    if (billingEnforcementMode(service.env) !== 'enforce') {
+        return;
+    }
+    const decision = await entitlementForWorkspace(service, auth.workspaceId);
+    if (!decision.access_allowed) {
+        throw new HttpError(
+            402,
+            'Hosted storage requires an active subscription ($5/month or $15/year).',
+            {
+                code: 'payment_required',
+                billing_status: decision.billing_status,
+                grace_ends_at: decision.grace_ends_at,
+            },
+        );
+    }
+}
+
+async function billingStatus(service: Service) {
+    const auth = await authenticate(service, 'ingest');
+    return entitlementForWorkspace(service, auth.workspaceId);
+}
+
+async function billingCheckout(service: Service, payload: Row) {
+    const auth = await authenticate(service, 'ingest');
+    if (!isPlanSlug(payload.plan)) {
+        throw new HttpError(400, 'Unknown hosted billing plan');
+    }
+    const plan = payload.plan;
+    const productId = productIdForPlan(service.env, plan);
+    const returnUrl = validatedReturnUrl(service.env, payload.return_url);
+    const context = await service.store.workspaceBillingContext(auth.workspaceId);
+    const existingCustomerId = (context.billing as WorkspaceBillingRow | null)?.dodo_customer_id;
+    const email = typeof payload.email === 'string' && payload.email.trim()
+        ? payload.email.trim()
+        : null;
+    const customer = existingCustomerId
+        ? { customer_id: existingCustomerId }
+        : (email ? { email } : undefined);
+
+    const client = createDodoClient(service.env, { requireApiKey: true });
+    let session;
+    try {
+        session = await client.checkoutSessions.create({
+            product_cart: [{ product_id: productId, quantity: 1 }],
+            ...(customer ? { customer } : {}),
+            metadata: {
+                workspace_id: auth.workspaceId,
+                plan_slug: plan,
+            },
+            return_url: returnUrl,
+        });
+    } catch {
+        throw new HttpError(502, 'Could not start checkout session');
+    }
+    if (!session.session_id || !session.checkout_url) {
+        throw new HttpError(502, 'Checkout provider returned an incomplete session');
+    }
+    const at = now();
+    await service.store.saveCheckoutSession(auth, {
+        session_id: session.session_id,
+        workspace_id: auth.workspaceId,
+        plan_slug: plan,
+        product_id: productId,
+        status: 'created',
+        created_at: at,
+        updated_at: at,
+    });
+    return {
+        session_id: session.session_id,
+        checkout_url: session.checkout_url,
+        plan,
+    };
+}
+
+async function billingCheckoutStatus(service: Service, sessionId: string) {
+    const auth = await authenticate(service, 'ingest');
+    const owned = await service.store.checkoutSessionForWorkspace(auth.workspaceId, sessionId);
+    if (!owned) {
+        throw new HttpError(404, 'Checkout session not found');
+    }
+    const client = createDodoClient(service.env, { requireApiKey: true });
+    let retrieved;
+    try {
+        retrieved = await client.checkoutSessions.retrieve(sessionId);
+    } catch {
+        throw new HttpError(502, 'Could not verify checkout session');
+    }
+    const mappedStatus = mapCheckoutPaymentStatus(retrieved.payment_status);
+    if (mappedStatus !== owned.status) {
+        await service.store.updateCheckoutSessionStatus(auth, sessionId, mappedStatus, now());
+    }
+    const billing = await entitlementForWorkspace(service, auth.workspaceId);
+    return {
+        session_id: sessionId,
+        plan_slug: owned.plan_slug,
+        payment_status: retrieved.payment_status ?? null,
+        session_status: mappedStatus,
+        billing,
+    };
+}
+
+async function billingPortal(service: Service, payload: Row) {
+    const auth = await authenticate(service, 'ingest');
+    const context = await service.store.workspaceBillingContext(auth.workspaceId);
+    const customerId = (context.billing as WorkspaceBillingRow | null)?.dodo_customer_id;
+    if (!customerId) {
+        throw new HttpError(404, 'No billing account found for this workspace');
+    }
+    const returnUrl = validatedReturnUrl(service.env, payload.return_url);
+    const client = createDodoClient(service.env, { requireApiKey: true });
+    let portal;
+    try {
+        portal = await client.customers.customerPortal.create(customerId, {
+            return_url: returnUrl,
+        });
+    } catch {
+        throw new HttpError(502, 'Could not open customer billing portal');
+    }
+    if (!portal.link) {
+        throw new HttpError(502, 'Billing portal returned no URL');
+    }
+    return { url: portal.link };
+}
+
+async function reconcileCanonicalSubscription(
+    env: WorkerEnv,
+    subscriptionId: string | null,
+    data: Row,
+): Promise<Row> {
+    if (!subscriptionId || !(env.DODO_PAYMENTS_API_KEY ?? '').trim()) {
+        return data;
+    }
+    try {
+        const apiClient = createDodoClient(env, { requireApiKey: true });
+        const latest = await apiClient.subscriptions.retrieve(subscriptionId);
+        if (!record(latest)) {
+            return data;
+        }
+        const latestMeta = record(latest.metadata) && Object.keys(latest.metadata).length > 0
+            ? latest.metadata
+            : data.metadata;
+        return { ...data, ...latest, metadata: latestMeta };
+    } catch {
+        // Fall back to the cryptographically verified webhook payload on transient Dodo API error.
+        return data;
+    }
+}
+
+async function verifyDodoWebhook(
+    service: Service,
+): Promise<{ webhookId: string; type: string; data: Row }> {
+    const client = createDodoClient(service.env, { requireWebhookKey: true });
+    const rawBody = await rawBodyText(service.request, webhookMaxBytes);
+    const webhookId = (service.request.headers.get('webhook-id') ?? '').trim();
+    const webhookSignature = (service.request.headers.get('webhook-signature') ?? '').trim();
+    const webhookTimestamp = (service.request.headers.get('webhook-timestamp') ?? '').trim();
+    if (!webhookId || !webhookSignature || !webhookTimestamp) {
+        throw new HttpError(401, 'Missing webhook signature headers');
+    }
+    try {
+        const event = client.webhooks.unwrap(rawBody, {
+            headers: {
+                'webhook-id': webhookId,
+                'webhook-signature': webhookSignature,
+                'webhook-timestamp': webhookTimestamp,
+            },
+        }) as unknown as { type: string; data: Row };
+        return { webhookId, type: event.type, data: record(event.data) ? event.data : {} };
+    } catch {
+        throw new HttpError(401, 'Invalid webhook signature');
+    }
+}
+
+async function dodoWebhook(service: Service) {
+    const { webhookId, type, data } = await verifyDodoWebhook(service);
+    const receivedAt = now();
+    if (!isSubscriptionWebhookType(type)) {
+        const res = await service.store.applyWebhookBillingEvent({
+            webhookId,
+            eventType: type,
+            subscriptionId: null,
+            workspaceId: null,
+            billingRow: null,
+            receivedAt,
+        });
+        return { received: true, duplicate: res.duplicate };
+    }
+
+    const initial = extractWebhookSubscriptionFields(type, data, service.env);
+    const canonical = await reconcileCanonicalSubscription(
+        service.env,
+        initial.subscriptionId,
+        data,
+    );
+    const fields = extractWebhookSubscriptionFields(type, canonical, service.env);
+    const workspaceId = await service.store.resolveWebhookWorkspaceId(
+        fields.metadataWorkspaceId,
+        fields.subscriptionId,
+        fields.customerId,
+    );
+    const billingRow = workspaceId
+        ? {
+            workspace_id: workspaceId,
+            billing_status: fields.billingStatus,
+            plan_slug: fields.planSlug,
+            dodo_customer_id: fields.customerId,
+            dodo_subscription_id: fields.subscriptionId,
+            dodo_product_id: fields.productId,
+            grace_ends_at: null,
+            current_period_end: fields.currentPeriodEnd,
+            cancel_at_period_end: fields.cancelAtPeriodEnd,
+            updated_at: receivedAt,
+        }
+        : null;
+    const res = await service.store.applyWebhookBillingEvent({
+        webhookId,
+        eventType: type,
+        subscriptionId: fields.subscriptionId,
+        workspaceId,
+        billingRow,
+        receivedAt,
+    });
+    return { received: true, duplicate: res.duplicate };
 }
 
 function serialize(payload: unknown) {
@@ -295,9 +644,21 @@ function json(payload: unknown, status = 200) {
     return respond(serialize(payload), status);
 }
 
+async function rawBodyText(request: Request, maxBytes: number): Promise<string> {
+    const parts = await bodyBytes(request, maxBytes);
+    const input = await new Blob(parts).arrayBuffer();
+    assert(input.byteLength <= maxBytes, 'The body was read within capacity');
+    try {
+        const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false });
+        return decoder.decode(input);
+    } catch {
+        throw new HttpError(400, 'Invalid UTF-8 body');
+    }
+}
+
 // Reads at most capacity.requestBytes, so that a client cannot make the Worker buffer more.
 async function jsonBody(request: Request): Promise<Row> {
-    const parts = await jsonBodyBytes(request);
+    const parts = await bodyBytes(request, capacity.requestBytes);
     const input = await new Blob(parts).arrayBuffer();
     assert(input.byteLength <= capacity.requestBytes, 'The body was read within capacity');
     let payload: unknown;
@@ -313,7 +674,7 @@ async function jsonBody(request: Request): Promise<Row> {
     return payload;
 }
 
-async function jsonBodyBytes(request: Request): Promise<Uint8Array[]> {
+async function bodyBytes(request: Request, maxBytes: number): Promise<Uint8Array[]> {
     const parts: Uint8Array[] = [];
     const reader = request.body?.getReader();
     if (!reader) {
@@ -321,16 +682,16 @@ async function jsonBodyBytes(request: Request): Promise<Uint8Array[]> {
     }
     let bytes = 0;
     // Every chunk that is not empty adds a byte, so this many reads exceed the byte capacity.
-    const readsMax = capacity.requestBytes + 1;
+    const readsMax = maxBytes + 1;
     try {
         for (let reads = 0; reads <= readsMax; reads++) {
             const result = await reader.read();
             if (result.done) {
-                assert(bytes <= capacity.requestBytes, 'A complete body fits the capacity');
+                assert(bytes <= maxBytes, 'A complete body fits the capacity');
                 return parts;
             }
             bytes += result.value.byteLength;
-            if (bytes > capacity.requestBytes) {
+            if (bytes > maxBytes) {
                 break;
             }
             parts.push(result.value);

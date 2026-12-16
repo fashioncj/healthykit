@@ -24,5 +24,6 @@ web/*.tsbuildinfo
 .wrangler/
 supabase/.temp/
 cloudflare/.dev.vars*
+cloudflare/node_modules/
 cloudflare/worker-configuration.d.ts
 .build/

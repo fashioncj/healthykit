@@ -18,7 +18,7 @@ export type Auth = {
 
 // An HttpError is an operating error: the client sees its status and its message.
 export class HttpError extends Error {
-    constructor(public status: number, message: string) {
+    constructor(public status: number, message: string, public extra?: Row) {
         super(message);
     }
 }
@@ -440,14 +440,47 @@ export class Store {
         }
     }
 
-    async provision(workspace: Row, tokens: Row[], oldAuth?: Auth) {
+    async provision(
+        workspace: Row,
+        tokens: Row[],
+        oldAuth?: Auth,
+        options?: { initialBilling?: Row | null; preservedGraceEndsAt?: string | null },
+    ) {
         assert(tokens.length > 0, 'A workspace is provisioned with tokens');
         const statements = [];
-        if (oldAuth) {
-            const workspaceId = oldAuth.workspaceId;
-            statements.push(this.statement('DELETE FROM workspaces WHERE id=?', [workspaceId]));
-        }
         statements.push(this.upsert('workspaces', workspace, ['id']));
+        if (oldAuth) {
+            const oldWorkspaceId = oldAuth.workspaceId;
+            statements.push(this.statement(
+                'UPDATE workspace_billing SET workspace_id=? WHERE workspace_id=?',
+                [workspace.id, oldWorkspaceId],
+            ));
+            statements.push(this.statement(
+                'UPDATE billing_checkout_sessions SET workspace_id=? WHERE workspace_id=?',
+                [workspace.id, oldWorkspaceId],
+            ));
+            if (options?.preservedGraceEndsAt) {
+                statements.push(this.statement(
+                    'INSERT INTO workspace_billing ' +
+                    '(workspace_id,billing_status,plan_slug,dodo_customer_id,' +
+                    'dodo_subscription_id,dodo_product_id,grace_ends_at,' +
+                    'current_period_end,cancel_at_period_end,updated_at) ' +
+                    "SELECT ?,'grace',NULL,NULL,NULL,NULL,?,NULL,0,? " +
+                    'WHERE NOT EXISTS (SELECT 1 FROM workspace_billing WHERE workspace_id=?)',
+                    [
+                        workspace.id,
+                        options.preservedGraceEndsAt,
+                        workspace.created_at,
+                        workspace.id,
+                    ],
+                ));
+            }
+            statements.push(this.statement('DELETE FROM workspaces WHERE id=?', [oldWorkspaceId]));
+        } else if (options?.initialBilling) {
+            statements.push(
+                this.upsert('workspace_billing', options.initialBilling, ['workspace_id']),
+            );
+        }
         for (const token of tokens) {
             statements.push(this.upsert('access_tokens', token, ['id']));
         }
@@ -455,6 +488,201 @@ export class Store {
             await this.mutate(oldAuth, statements);
         } else {
             await this.batch(statements);
+        }
+    }
+
+    async workspaceBillingContext(workspaceId: string): Promise<{
+        createdAt: string;
+        billing: Row | null;
+        appleEntitlement: { active: boolean; expiresAt: string | null } | null;
+    }> {
+        const results = await this.batch([
+            this.statement('SELECT created_at FROM workspaces WHERE id=?', [workspaceId]),
+            this.statement(
+                'SELECT workspace_id,billing_status,plan_slug,dodo_customer_id,' +
+                'dodo_subscription_id,dodo_product_id,grace_ends_at,current_period_end,' +
+                'cancel_at_period_end,updated_at FROM workspace_billing WHERE workspace_id=?',
+                [workspaceId],
+            ),
+        ]);
+        if (!results[0].results.length) {
+            throw new HttpError(403, invalidTokenMessage);
+        }
+        const appleEntitlement = await this.appleEntitlementForWorkspace(workspaceId);
+        return {
+            createdAt: results[0].results[0].created_at as string,
+            billing: results[1].results[0] ?? null,
+            appleEntitlement,
+        };
+    }
+
+    private async appleEntitlementForWorkspace(
+        workspaceId: string,
+    ): Promise<{ active: boolean; expiresAt: string | null } | null> {
+        try {
+            const current = now();
+            const rows = await this.batch([
+                this.statement(
+                    'SELECT expires_at FROM entitlements ' +
+                    'WHERE workspace_id=? AND revoked_at IS NULL ' +
+                    'AND (expires_at IS NULL OR expires_at>?) ' +
+                    'ORDER BY expires_at IS NULL DESC, expires_at DESC LIMIT 1',
+                    [workspaceId, current],
+                ),
+            ]);
+            if (!rows[0].results.length) {
+                return null;
+            }
+            const expiresAt = rows[0].results[0].expires_at as string | null;
+            return { active: true, expiresAt };
+        } catch {
+            // Fresh dev databases without legacy 0005_paywall.sql have no entitlements table.
+            return null;
+        }
+    }
+
+    async saveCheckoutSession(auth: Auth, session: Row) {
+        assert(session.workspace_id === auth.workspaceId, 'Checkout session belongs to workspace');
+        await this.mutate(auth, [
+            this.upsert('billing_checkout_sessions', session, ['session_id']),
+        ]);
+    }
+
+    async checkoutSessionForWorkspace(
+        workspaceId: string,
+        sessionId: string,
+    ): Promise<Row | null> {
+        const results = await this.batch([
+            this.statement(
+                'SELECT session_id,workspace_id,plan_slug,product_id,' +
+                'status,created_at,updated_at ' +
+                'FROM billing_checkout_sessions WHERE session_id=? AND workspace_id=?',
+                [sessionId, workspaceId],
+            ),
+        ]);
+        return results[0].results[0] ?? null;
+    }
+
+    async updateCheckoutSessionStatus(
+        auth: Auth,
+        sessionId: string,
+        status: string,
+        updatedAt: string,
+    ) {
+        await this.mutate(auth, [
+            this.statement(
+                'UPDATE billing_checkout_sessions SET status=?,updated_at=? ' +
+                'WHERE session_id=? AND workspace_id=?',
+                [status, updatedAt, sessionId, auth.workspaceId],
+            ),
+        ]);
+    }
+
+    async resolveWebhookWorkspaceId(
+        metadataWorkspaceId: string | null,
+        subscriptionId: string | null,
+        customerId: string | null,
+    ): Promise<string | null> {
+        if (metadataWorkspaceId) {
+            const existing = await this.batch([
+                this.statement('SELECT id FROM workspaces WHERE id=?', [metadataWorkspaceId]),
+            ]);
+            if (existing[0].results.length) {
+                return metadataWorkspaceId;
+            }
+        }
+        if (subscriptionId) {
+            const bySub = await this.batch([
+                this.statement(
+                    'SELECT workspace_id FROM workspace_billing WHERE dodo_subscription_id=?',
+                    [subscriptionId],
+                ),
+            ]);
+            if (bySub[0].results.length) {
+                return bySub[0].results[0].workspace_id as string;
+            }
+        }
+        if (customerId) {
+            const byCust = await this.batch([
+                this.statement(
+                    'SELECT workspace_id FROM workspace_billing WHERE dodo_customer_id=? ' +
+                    'ORDER BY updated_at DESC LIMIT 1',
+                    [customerId],
+                ),
+            ]);
+            if (byCust[0].results.length) {
+                return byCust[0].results[0].workspace_id as string;
+            }
+        }
+        return null;
+    }
+
+    async applyWebhookBillingEvent(input: {
+        webhookId: string;
+        eventType: string;
+        subscriptionId: string | null;
+        workspaceId: string | null;
+        billingRow: Row | null;
+        receivedAt: string;
+    }): Promise<{ duplicate: boolean }> {
+        const statements: D1PreparedStatement[] = [
+            this.statement(
+                'INSERT INTO billing_webhook_events ' +
+                '(webhook_id,event_type,subscription_id,workspace_id,received_at) ' +
+                'VALUES (?,?,?,?,?)',
+                [
+                    input.webhookId,
+                    input.eventType,
+                    input.subscriptionId,
+                    input.workspaceId,
+                    input.receivedAt,
+                ],
+            ),
+        ];
+        if (input.billingRow) {
+            statements.push(this.statement(
+                'INSERT INTO workspace_billing ' +
+                '(workspace_id,billing_status,plan_slug,dodo_customer_id,dodo_subscription_id,' +
+                'dodo_product_id,grace_ends_at,current_period_end,cancel_at_period_end,' +
+                'updated_at) VALUES (?,?,?,?,?,?,?,?,?,?) ' +
+                'ON CONFLICT(workspace_id) DO UPDATE SET ' +
+                'billing_status=excluded.billing_status,' +
+                'plan_slug=COALESCE(excluded.plan_slug,workspace_billing.plan_slug),' +
+                'dodo_customer_id=COALESCE(' +
+                'excluded.dodo_customer_id,workspace_billing.dodo_customer_id),' +
+                'dodo_subscription_id=COALESCE(' +
+                'excluded.dodo_subscription_id,workspace_billing.dodo_subscription_id),' +
+                'dodo_product_id=COALESCE(' +
+                'excluded.dodo_product_id,workspace_billing.dodo_product_id),' +
+                'grace_ends_at=COALESCE(' +
+                'workspace_billing.grace_ends_at,excluded.grace_ends_at),' +
+                'current_period_end=COALESCE(' +
+                'excluded.current_period_end,workspace_billing.current_period_end),' +
+                'cancel_at_period_end=excluded.cancel_at_period_end,' +
+                'updated_at=excluded.updated_at',
+                [
+                    input.billingRow.workspace_id,
+                    input.billingRow.billing_status,
+                    input.billingRow.plan_slug,
+                    input.billingRow.dodo_customer_id,
+                    input.billingRow.dodo_subscription_id,
+                    input.billingRow.dodo_product_id,
+                    input.billingRow.grace_ends_at,
+                    input.billingRow.current_period_end,
+                    input.billingRow.cancel_at_period_end,
+                    input.billingRow.updated_at,
+                ],
+            ));
+        }
+        try {
+            await this.batch(statements);
+            return { duplicate: false };
+        } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            if (message.includes('UNIQUE constraint failed: billing_webhook_events.webhook_id')) {
+                return { duplicate: true };
+            }
+            throw error;
         }
     }
 

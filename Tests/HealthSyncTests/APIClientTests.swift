@@ -1945,3 +1945,111 @@ final class RawHistoryBackfillTests: XCTestCase {
         }
     }
 }
+
+final class HostedBillingAPITests: XCTestCase {
+    func testHostedBillingStatusRequestBuildsGetWithBearerToken() throws {
+        let request = try APIClient.makeHostedBillingStatusRequest(
+            baseURL: "https://api.healthysync.app",
+            token: "hs_ingest_test"
+        )
+        XCTAssertEqual(request.httpMethod, "GET")
+        XCTAssertEqual(
+            request.url?.absoluteString,
+            "https://api.healthysync.app/api/hosted/billing/status"
+        )
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer hs_ingest_test")
+    }
+
+    func testHostedBillingCheckoutRequestEncodesPlanAndReturnURL() throws {
+        let request = try APIClient.makeHostedBillingCheckoutRequest(
+            baseURL: "https://api.healthysync.app",
+            token: "hs_ingest_test",
+            plan: .hostedYearly,
+            returnURL: AppState.hostedBillingReturnURL
+        )
+        XCTAssertEqual(request.httpMethod, "POST")
+        XCTAssertEqual(
+            request.url?.absoluteString,
+            "https://api.healthysync.app/api/hosted/billing/checkout"
+        )
+        let body = try XCTUnwrap(request.httpBody)
+        let json = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: body) as? [String: String]
+        )
+        XCTAssertEqual(json["plan"], "hosted_yearly")
+        XCTAssertEqual(json["return_url"], "healthysync://billing/return")
+    }
+
+    func testHostedBillingCheckoutStatusAndPortalRequests() throws {
+        let statusRequest = try APIClient.makeHostedBillingCheckoutStatusRequest(
+            baseURL: "https://api.healthysync.app",
+            token: "hs_ingest_test",
+            sessionID: "cks_123"
+        )
+        XCTAssertEqual(statusRequest.httpMethod, "GET")
+        XCTAssertEqual(
+            statusRequest.url?.absoluteString,
+            "https://api.healthysync.app/api/hosted/billing/checkout-sessions/cks_123"
+        )
+
+        let portalRequest = try APIClient.makeHostedBillingPortalRequest(
+            baseURL: "https://api.healthysync.app",
+            token: "hs_ingest_test",
+            returnURL: AppState.hostedBillingReturnURL
+        )
+        XCTAssertEqual(portalRequest.httpMethod, "POST")
+        XCTAssertEqual(
+            portalRequest.url?.absoluteString,
+            "https://api.healthysync.app/api/hosted/billing/portal"
+        )
+    }
+
+    func testHostedBillingStatusDecodesGraceAndPlans() throws {
+        let payload = """
+        {
+          "workspace_id": "wk_test",
+          "enforcement_mode": "enforce",
+          "access_allowed": true,
+          "billing_status": "grace",
+          "plan_slug": null,
+          "grace_ends_at": "2026-12-27T00:00:00+00:00",
+          "current_period_end": null,
+          "cancel_at_period_end": false,
+          "has_customer_portal": false,
+          "plans": [
+            {
+              "slug": "hosted_monthly",
+              "name": "Hosted Storage Monthly",
+              "price_cents": 500,
+              "currency": "USD",
+              "interval": "month",
+              "display_price": "$5/month"
+            },
+            {
+              "slug": "hosted_yearly",
+              "name": "Hosted Storage Yearly",
+              "price_cents": 1500,
+              "currency": "USD",
+              "interval": "year",
+              "display_price": "$15/year"
+            }
+          ]
+        }
+        """
+        let decoded = try JSONDecoder().decode(
+            HostedBillingStatusResponse.self,
+            from: Data(payload.utf8)
+        )
+        XCTAssertEqual(decoded.billingStatus, .grace)
+        XCTAssertTrue(decoded.accessAllowed)
+        XCTAssertEqual(decoded.plans.count, 2)
+        XCTAssertEqual(decoded.plans[0].priceCents, 500)
+        XCTAssertEqual(decoded.plans[1].priceCents, 1500)
+    }
+
+    func testPaymentRequiredErrorMessageMentionsPlans() {
+        let message = APIClientError.paymentRequired.userMessage
+        XCTAssertTrue(message.contains("$5/month"))
+        XCTAssertTrue(message.contains("$15/year"))
+    }
+}
