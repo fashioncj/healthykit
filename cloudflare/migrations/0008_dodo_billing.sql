@@ -1,5 +1,20 @@
--- Dodo Payments billing and server-verified entitlements for hosted workspaces.
--- Keeps slot 0005 reserved for the legacy paywall migration and uses dedicated tables.
+-- Dodo Payments web billing and unified entitlements for hosted workspaces.
+-- Keeps slot 0005 reserved for the live paywall migration (entitlements table) and
+-- creates entitlements with IF NOT EXISTS so fresh dev/test databases support Apple IAP too.
+
+CREATE TABLE IF NOT EXISTS entitlements (
+    original_transaction_id TEXT NOT NULL,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    product_id TEXT NOT NULL,
+    environment TEXT NOT NULL CHECK(environment IN ('Production','Sandbox')),
+    expires_at TEXT,
+    revoked_at TEXT,
+    signed_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(original_transaction_id, workspace_id)
+);
+
+CREATE INDEX IF NOT EXISTS entitlements_workspace ON entitlements(workspace_id);
 
 CREATE TABLE workspace_billing (
     workspace_id TEXT PRIMARY KEY NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,

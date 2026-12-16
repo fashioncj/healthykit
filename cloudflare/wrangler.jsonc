@@ -24,7 +24,7 @@
     "BILLING_LAUNCH_AT": "",
     "DODO_PRODUCT_ID_MONTHLY": "",
     "DODO_PRODUCT_ID_YEARLY": "",
-    "BILLING_ALLOWED_RETURN_URLS": "healthysync://billing/return,https://healthysync.app/billing/return"
+    "BILLING_ALLOWED_RETURN_URLS": "https://healthysync.app/billing,https://healthysync.app/billing/"
   },
   "ratelimits": [
     { "name": "PROVISION_LIMITER", "namespace_id": "47001", "simple": { "limit": 10, "period": 60 } },
