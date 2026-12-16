@@ -54,10 +54,7 @@ struct OnboardingDestinationView: View {
     }
 
     var body: some View {
-        ZStack {
-            HealthSyncTheme.backgroundGradient
-                .ignoresSafeArea()
-
+        ScrollViewReader { scroll in
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     VStack(alignment: .leading, spacing: 8) {
@@ -96,26 +93,33 @@ struct OnboardingDestinationView: View {
 
                     if choice == .hostedHealthSync {
                         hostedExplanation
+                            .id(StorageMode.hostedHealthSync)
                     }
                 }
                 .padding(24)
             }
             .scrollDismissesKeyboard(.interactively)
-        }
-        .safeAreaInset(edge: .bottom) {
-            NavigationLink(value: OnboardingStep.healthData) {
-                Text(isConfirmed ? "Continue" : "Confirm a destination to continue")
+            .safeAreaInset(edge: .bottom) {
+                NavigationLink(value: OnboardingStep.healthData) {
+                    Text(isConfirmed ? "Continue" : "Confirm a destination to continue")
+                }
+                .buttonStyle(HealthSyncTheme.PrimaryButtonStyle(
+                    isBusy: isBusy,
+                    gradient: continueGradient
+                ))
+                .disabled(!isConfirmed || isBusy)
+                .padding(.horizontal, 24)
+                .padding(.bottom, 8)
+                .accessibilityIdentifier("onboarding-destination-continue")
             }
-            .buttonStyle(HealthSyncTheme.PrimaryButtonStyle(
-                isBusy: isBusy,
-                gradient: continueGradient
-            ))
-            .disabled(!isConfirmed || isBusy)
-            .padding(.horizontal, 24)
-            .padding(.bottom, 8)
-            .accessibilityIdentifier("onboarding-destination-continue")
+            .onChange(of: choice, initial: true) { oldChoice, newChoice in
+                if oldChoice != newChoice { appState.lastError = nil }
+                if newChoice == .hostedHealthSync {
+                    scroll.scrollTo(StorageMode.hostedHealthSync, anchor: .bottom)
+                }
+            }
         }
-        .onChange(of: choice) { _, _ in appState.lastError = nil }
+        .background { HealthSyncTheme.backgroundGradient.ignoresSafeArea() }
         .navigationTitle("Storage Destination")
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(isBusy)
