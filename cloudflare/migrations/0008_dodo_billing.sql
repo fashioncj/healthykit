@@ -29,6 +29,7 @@ CREATE INDEX workspace_billing_subscription ON workspace_billing(dodo_subscripti
 CREATE TABLE billing_checkout_sessions (
     session_id TEXT PRIMARY KEY NOT NULL,
     workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    original_workspace_id TEXT NOT NULL,
     plan_slug TEXT NOT NULL CHECK(plan_slug IN ('hosted_monthly', 'hosted_yearly')),
     product_id TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'created' CHECK(status IN ('created', 'succeeded', 'failed', 'expired')),
@@ -37,6 +38,7 @@ CREATE TABLE billing_checkout_sessions (
 );
 
 CREATE INDEX billing_checkout_sessions_workspace ON billing_checkout_sessions(workspace_id, created_at DESC);
+CREATE INDEX billing_checkout_sessions_original_workspace ON billing_checkout_sessions(original_workspace_id, created_at DESC);
 
 CREATE TABLE billing_webhook_events (
     webhook_id TEXT PRIMARY KEY NOT NULL,

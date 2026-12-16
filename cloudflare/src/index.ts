@@ -496,6 +496,7 @@ async function billingCheckout(service: Service, payload: Row) {
     await service.store.saveCheckoutSession(auth, {
         session_id: session.session_id,
         workspace_id: auth.workspaceId,
+        original_workspace_id: auth.workspaceId,
         plan_slug: plan,
         product_id: productId,
         status: 'created',

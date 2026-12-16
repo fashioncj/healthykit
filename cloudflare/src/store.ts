@@ -599,9 +599,17 @@ export class Store {
         if (metadataWorkspaceId) {
             const existing = await this.batch([
                 this.statement('SELECT id FROM workspaces WHERE id=?', [metadataWorkspaceId]),
+                this.statement(
+                    'SELECT workspace_id FROM billing_checkout_sessions ' +
+                    'WHERE original_workspace_id=? ORDER BY created_at DESC LIMIT 1',
+                    [metadataWorkspaceId],
+                ),
             ]);
             if (existing[0].results.length) {
                 return metadataWorkspaceId;
+            }
+            if (existing[1].results.length) {
+                return existing[1].results[0].workspace_id as string;
             }
         }
         if (subscriptionId) {

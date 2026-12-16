@@ -702,6 +702,66 @@ test('workspace reset preserves paid subscription and does not extend grace', as
     });
     assert.equal(afterGrace.body.billing_status, 'grace');
     assert.equal(afterGrace.body.grace_ends_at, beforeGrace.body.grace_ends_at);
+
+    // 3. Checkout started before reset still credits the replacement workspace when webhook arrives.
+    const preReset = await provision(env);
+    const preCheckout = await call('/api/hosted/billing/checkout', {
+        token: preReset.ingest_token,
+        body: { plan: 'hosted_monthly' },
+        billingEnv: env,
+        dodoStub: {
+            checkoutResponse: {
+                session_id: 'cks_before_reset',
+                checkout_url: 'https://test.checkout.dodopayments.com/session/cks_before_reset',
+            },
+        },
+    });
+    assert.equal(preCheckout.status, 200);
+    const postReset = await call('/api/hosted/workspaces/reset', {
+        token: preReset.ingest_token,
+        body: { label: 'After Checkout Reset' },
+        billingEnv: env,
+    });
+    assert.equal(postReset.status, 200);
+    const delayedActive = JSON.stringify({
+        business_id: 'bus_test',
+        type: 'subscription.active',
+        timestamp: new Date().toISOString(),
+        data: {
+            payload_type: 'Subscription',
+            subscription_id: 'sub_after_reset_1',
+            product_id: 'pdt_test_monthly_5',
+            status: 'active',
+            next_billing_date: '2027-01-20T00:00:00Z',
+            cancel_at_next_billing_date: false,
+            customer: { customer_id: 'cus_after_reset_1' },
+            metadata: { workspace_id: preReset.workspace_id, plan_slug: 'hosted_monthly' },
+        },
+    });
+    const delayedRes = await call('/api/webhooks/dodo', {
+        method: 'POST',
+        rawBody: delayedActive,
+        billingEnv: env,
+        extraHeaders: signWebhook(delayedActive, 'msg_after_reset_1'),
+        dodoStub: {
+            subscriptionRetrieveResponse: {
+                subscription_id: 'sub_after_reset_1',
+                product_id: 'pdt_test_monthly_5',
+                status: 'active',
+                next_billing_date: '2027-01-20T00:00:00Z',
+                cancel_at_next_billing_date: false,
+                customer: { customer_id: 'cus_after_reset_1' },
+                metadata: { workspace_id: preReset.workspace_id, plan_slug: 'hosted_monthly' },
+            },
+        },
+    });
+    assert.equal(delayedRes.status, 200);
+    const creditedStatus = await call('/api/hosted/billing/status', {
+        token: postReset.body.ingest_token,
+        billingEnv: env,
+    });
+    assert.equal(creditedStatus.body.access_allowed, true);
+    assert.equal(creditedStatus.body.billing_status, 'active');
 });
 
 test('preserves /api/app/config, /api/hosted/plan, and legacy Apple entitlements', async () => {
