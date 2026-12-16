@@ -1093,23 +1093,33 @@ struct SettingsView: View {
                     )
                 }
 
-                if billing.billingStatus == .active || billing.billingStatus == .pastDue {
-                    if billing.hasCustomerPortal {
-                        Button {
-                            Task {
-                                if let url = await appState.openHostedBillingPortalURL() {
-                                    openURL(url)
-                                }
+                if billing.hasCustomerPortal {
+                    Button {
+                        Task {
+                            if let url = await appState.openHostedBillingPortalURL() {
+                                openURL(url)
                             }
-                        } label: {
-                            Label("Manage subscription", systemImage: "creditcard")
                         }
-                        .buttonStyle(SettingsActionButtonStyle(
-                            color: HealthSyncTheme.primaryBlue, filled: false
-                        ))
-                        .disabled(appState.isBillingBusy)
+                    } label: {
+                        Label("Manage subscription", systemImage: "creditcard")
                     }
-                } else if billing.enforcementMode == "enforce" || billing.billingStatus == .grace {
+                    .buttonStyle(SettingsActionButtonStyle(
+                        color: HealthSyncTheme.primaryBlue,
+                        filled: billing.billingStatus == .onHold || billing.billingStatus == .paused
+                    ))
+                    .disabled(appState.isBillingBusy)
+                }
+
+                if billing.billingStatus == .onHold || billing.billingStatus == .paused {
+                    Button {
+                        Task { await appState.reconcileHostedBillingAfterReturn() }
+                    } label: {
+                        Label("Refresh payment status", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(SettingsActionButtonStyle(color: .secondary, filled: false))
+                    .disabled(appState.isBillingBusy)
+                } else if billing.billingStatus != .active && billing.billingStatus != .pastDue,
+                          billing.enforcementMode == "enforce" || billing.billingStatus == .grace {
                     hostedPlanSubscribeControls
                 }
             }
