@@ -680,7 +680,11 @@ export class Store {
                 'current_period_end=COALESCE(' +
                 'excluded.current_period_end,workspace_billing.current_period_end),' +
                 'cancel_at_period_end=excluded.cancel_at_period_end,' +
-                'updated_at=excluded.updated_at',
+                'updated_at=excluded.updated_at ' +
+                'WHERE workspace_billing.dodo_subscription_id IS NULL ' +
+                'OR workspace_billing.dodo_subscription_id=excluded.dodo_subscription_id ' +
+                "OR excluded.billing_status IN ('active','past_due') " +
+                "OR workspace_billing.billing_status NOT IN ('active','past_due')",
                 [
                     input.billingRow.workspace_id,
                     input.billingRow.billing_status,

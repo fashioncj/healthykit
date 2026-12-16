@@ -621,6 +621,76 @@ test('webhook verifies signature, deduplicates, reconciles out-of-order events',
     });
     assert.equal(blockedIngest.status, 402);
     assert.equal(blockedIngest.body.billing_status, 'on_hold');
+
+    // Resubscribing with a new subscription supersedes old sub, and late expiry for old sub
+    // does NOT revoke the active replacement subscription.
+    const newActive = JSON.stringify({
+        business_id: 'bus_test',
+        type: 'subscription.active',
+        timestamp: new Date().toISOString(),
+        data: {
+            payload_type: 'Subscription',
+            subscription_id: 'sub_test_lifecycle_2',
+            product_id: 'pdt_test_yearly_15',
+            status: 'active',
+            next_billing_date: '2027-12-17T00:00:00Z',
+            cancel_at_next_billing_date: false,
+            customer: { customer_id: 'cus_test_1' },
+            metadata: { workspace_id: ws.workspace_id, plan_slug: 'hosted_yearly' },
+        },
+    });
+    await call('/api/webhooks/dodo', {
+        method: 'POST',
+        rawBody: newActive,
+        billingEnv: env,
+        extraHeaders: signWebhook(newActive, 'msg_resub_active_2'),
+        dodoStub: {
+            subscriptionRetrieveResponse: {
+                subscription_id: 'sub_test_lifecycle_2',
+                product_id: 'pdt_test_yearly_15',
+                status: 'active',
+                next_billing_date: '2027-12-17T00:00:00Z',
+                cancel_at_next_billing_date: false,
+                customer: { customer_id: 'cus_test_1' },
+                metadata: { workspace_id: ws.workspace_id, plan_slug: 'hosted_yearly' },
+            },
+        },
+    });
+    const staleOldExpired = JSON.stringify({
+        business_id: 'bus_test',
+        type: 'subscription.expired',
+        timestamp: new Date().toISOString(),
+        data: {
+            payload_type: 'Subscription',
+            subscription_id: 'sub_test_lifecycle_1',
+            product_id: 'pdt_test_monthly_5',
+            status: 'expired',
+            customer: { customer_id: 'cus_test_1' },
+            metadata: { workspace_id: ws.workspace_id },
+        },
+    });
+    await call('/api/webhooks/dodo', {
+        method: 'POST',
+        rawBody: staleOldExpired,
+        billingEnv: env,
+        extraHeaders: signWebhook(staleOldExpired, 'msg_old_sub_expired'),
+        dodoStub: {
+            subscriptionRetrieveResponse: {
+                subscription_id: 'sub_test_lifecycle_1',
+                product_id: 'pdt_test_monthly_5',
+                status: 'expired',
+                customer: { customer_id: 'cus_test_1' },
+                metadata: { workspace_id: ws.workspace_id },
+            },
+        },
+    });
+    const stillActive = await call('/api/hosted/billing/status', {
+        token: ws.ingest_token,
+        billingEnv: env,
+    });
+    assert.equal(stillActive.body.access_allowed, true);
+    assert.equal(stillActive.body.billing_status, 'active');
+    assert.equal(stillActive.body.plan_slug, 'hosted_yearly');
 });
 
 test('workspace reset preserves paid subscription and does not extend grace', async () => {
