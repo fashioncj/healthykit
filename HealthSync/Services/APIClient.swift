@@ -227,12 +227,14 @@ struct AppleBillingTransactionRequest: Codable {
 
 struct AppleHostedPlanResponse: Codable, Equatable {
     let state: String
-    let paywallState: String
+    let paywallEnforced: Bool?
+    let accessAllowed: Bool?
     let plusExpiresAt: String?
 
     private enum CodingKeys: String, CodingKey {
         case state
-        case paywallState = "paywall_state"
+        case paywallEnforced = "paywall_enforced"
+        case accessAllowed = "access_allowed"
         case plusExpiresAt = "plus_expires_at"
     }
 }

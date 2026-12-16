@@ -2045,6 +2045,28 @@ final class HostedBillingAPITests: XCTestCase {
         )
     }
 
+    func testAppleHostedPlanResponseDecodesWorkerPlanPayload() throws {
+        let payload = """
+        {
+          "workspace_id": "wk_test",
+          "state": "plus",
+          "paywall_enforced": true,
+          "billing_status": "active",
+          "billing_provider": "apple",
+          "access_allowed": true,
+          "plus_expires_at": "2027-12-16T00:00:00Z"
+        }
+        """
+        let decoded = try JSONDecoder().decode(
+            AppleHostedPlanResponse.self,
+            from: Data(payload.utf8)
+        )
+        XCTAssertEqual(decoded.state, "plus")
+        XCTAssertEqual(decoded.paywallEnforced, true)
+        XCTAssertEqual(decoded.accessAllowed, true)
+        XCTAssertEqual(decoded.plusExpiresAt, "2027-12-16T00:00:00Z")
+    }
+
     func testPaymentRequiredErrorMessageMentionsPlans() {
         let message = APIClientError.paymentRequired.userMessage
         XCTAssertTrue(message.contains("$5/month"))
