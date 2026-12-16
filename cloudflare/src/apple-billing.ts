@@ -1,9 +1,14 @@
+import { HOSTED_PLANS } from './dodo';
 import { HttpError, type Row } from './store';
 
 const appleRootSha256 = '63343abfb89a6a03ebb57e9b3f5fa7be7c4f5c756f3017b3a8c488c3653e9179';
 const bundleId = 'com.megabyte0x.HealthSync';
 const lifetimeProduct = bundleId + '.plus.lifetime';
-const products = [lifetimeProduct, bundleId + '.plus.yearly'];
+const products = [
+    ...HOSTED_PLANS.map(plan => plan.apple_product_id),
+    bundleId + '.plus.yearly',
+    lifetimeProduct,
+];
 const curves = new Map<string, [string, number]>([
     ['2a8648ce3d030107', ['P-256', 32]],
     ['2b81040022', ['P-384', 48]],
@@ -129,10 +134,11 @@ export async function verifyAppleJws(jws: unknown): Promise<Row> {
     }
 }
 
-export function entitlement(transaction: Row) {
+export function entitlement(transaction: Row, allowSandbox = false) {
     const lifetime = transaction.productId === lifetimeProduct;
+    const allowedEnvs = allowSandbox ? ['Production', 'Sandbox'] : ['Production'];
     if (transaction.bundleId !== bundleId || !products.includes(transaction.productId) ||
-        !['Production', 'Sandbox'].includes(transaction.environment) ||
+        !allowedEnvs.includes(transaction.environment) ||
         typeof transaction.originalTransactionId !== 'string' ||
         !Number.isFinite(Number(transaction.signedDate)) ||
         (!lifetime && !Number.isFinite(Number(transaction.expiresDate)))) throw bad();

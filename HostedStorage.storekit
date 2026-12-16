@@ -1,0 +1,74 @@
+{
+  "identifier" : "1B6FDBD7-D841-425F-9FA2-3CFC1E23DB8B",
+  "nonRenewingSubscriptions" : [],
+  "products" : [],
+  "settings" : {
+    "_failTransactionsEnabled" : false,
+    "_locale" : "en_US",
+    "_storefront" : "USA",
+    "_storeKitErrors" : []
+  },
+  "subscriptionGroups" : [
+    {
+      "id" : "59095CBF-6ABF-4AF8-82D3-90F3D48E7E6D",
+      "localizations" : [
+        {
+          "description" : "Private hosted storage for your HealthSync data.",
+          "displayName" : "Hosted Storage",
+          "locale" : "en_US"
+        }
+      ],
+      "name" : "hosted-storage",
+      "subscriptions" : [
+        {
+          "adHocOffers" : [],
+          "codeOffers" : [],
+          "displayPrice" : "5.00",
+          "familyShareable" : false,
+          "groupNumber" : 1,
+          "internalID" : "52B5F884-D0E2-4373-A300-8F991C96C55A",
+          "introductoryOffer" : null,
+          "localizations" : [
+            {
+              "description" : "Private hosted HealthSync storage, billed monthly.",
+              "displayName" : "Hosted Storage Monthly",
+              "locale" : "en_US"
+            }
+          ],
+          "productID" : "monthly",
+          "recurringSubscriptionPeriod" : "P1M",
+          "referenceName" : "Hosted Storage Monthly",
+          "subscriptionGroupID" : "59095CBF-6ABF-4AF8-82D3-90F3D48E7E6D",
+          "type" : "RecurringSubscription",
+          "winBackOffers" : []
+        },
+        {
+          "adHocOffers" : [],
+          "codeOffers" : [],
+          "displayPrice" : "15.00",
+          "familyShareable" : false,
+          "groupNumber" : 1,
+          "internalID" : "E96DCC42-FBBD-4AFB-9D20-15CD8CC2A082",
+          "introductoryOffer" : null,
+          "localizations" : [
+            {
+              "description" : "Private hosted HealthSync storage, billed yearly.",
+              "displayName" : "Hosted Storage Yearly",
+              "locale" : "en_US"
+            }
+          ],
+          "productID" : "yearly_hosted_storage",
+          "recurringSubscriptionPeriod" : "P1Y",
+          "referenceName" : "Hosted Storage Yearly",
+          "subscriptionGroupID" : "59095CBF-6ABF-4AF8-82D3-90F3D48E7E6D",
+          "type" : "RecurringSubscription",
+          "winBackOffers" : []
+        }
+      ]
+    }
+  ],
+  "version" : {
+    "major" : 3,
+    "minor" : 0
+  }
+}

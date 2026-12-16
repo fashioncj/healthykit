@@ -18,7 +18,7 @@ const appleFixture = {
     originalTransactionId: 'synthetic-original',
     bundleId: 'com.megabyte0x.HealthSync',
     productId: product,
-    environment: 'Sandbox',
+    environment: 'Production',
     signedDate: Date.parse('2026-01-01T00:00:00Z'),
 };
 
@@ -51,6 +51,40 @@ const billingFixtures = {
                     }
                     if (input === 'synthetic-renewal-notification') {
                         return { data: { signedTransactionInfo: 'synthetic-renewal' } };
+                    }
+                    if (input === 'synthetic-sandbox-purchase') {
+                        return { ...purchased, environment: 'Sandbox' };
+                    }
+                    if (input === 'synthetic-term1') {
+                        return {
+                            ...purchased,
+                            originalTransactionId: 'synthetic-term-sub',
+                            productId: 'monthly',
+                            signedDate: purchased.signedDate + 1000,
+                            expiresDate: Date.now() + 5 * 86400000,
+                        };
+                    }
+                    if (input === 'synthetic-term2') {
+                        return {
+                            ...purchased,
+                            originalTransactionId: 'synthetic-term-sub',
+                            productId: 'yearly_hosted_storage',
+                            signedDate: purchased.signedDate + 2000,
+                            expiresDate: Date.now() + 35 * 86400000,
+                        };
+                    }
+                    if (input === 'synthetic-term1-refund') {
+                        return {
+                            ...purchased,
+                            originalTransactionId: 'synthetic-term-sub',
+                            productId: 'monthly',
+                            signedDate: purchased.signedDate + 9000,
+                            expiresDate: Date.now() + 5 * 86400000,
+                            revocationDate: purchased.signedDate + 9000,
+                        };
+                    }
+                    if (input === 'synthetic-term1-refund-notification') {
+                        return { data: { signedTransactionInfo: 'synthetic-term1-refund' } };
                     }
                     if (input === 'synthetic-notification') {
                         return { data: { signedTransactionInfo: 'synthetic-revocation' } };
@@ -175,7 +209,7 @@ test('local D1 bootstrap, shard allocation and resumable moves preserve existing
         assert.equal((await call(ingestPath, old.ingest_token,
             exportBody({ deletions: [{ kind: 'metric', id: dead }] }))).body.deleted, 1);
         await DB.prepare('INSERT INTO entitlements VALUES (?,?,?,?,?,?,?,?)').bind(
-            'synthetic-legacy-purchase', old.workspace_id, product, 'Sandbox',
+            'synthetic-legacy-purchase', old.workspace_id, product, 'Production',
             null, null, stamp, stamp,
         ).run();
 
@@ -328,6 +362,27 @@ test('local D1 bootstrap, shard allocation and resumable moves preserve existing
         const stalePurchase = await call(transaction, reset.body.ingest_token, purchase);
         assert.equal(stalePurchase.body.state, 'trial');
         assert.equal((await call(planPath, old.ingest_token)).body.state, 'plus');
+
+        // Bug 1: Sandbox purchase is rejected when sandbox billing is off.
+        const sandboxAttempt = await call(transaction, reset.body.ingest_token,
+            { signed_transaction: 'synthetic-sandbox-purchase' });
+        assert.equal(sandboxAttempt.status, 400);
+
+        // Bug 2: Revoked purchase cannot grant Plus on another workspace with a free slot.
+        const freeSlotWs = await call(provisionPath, null, {});
+        assert.equal(freeSlotWs.status, 200);
+        const revokedReuse = await call(transaction, freeSlotWs.body.ingest_token, purchase);
+        assert.equal(revokedReuse.status, 403);
+
+        // Bug 3: Refund of earlier term (term1) must not revoke renewed current term (term2).
+        const termWs = await call(provisionPath, null, {});
+        assert.equal((await call(transaction, termWs.body.ingest_token,
+            { signed_transaction: 'synthetic-term1' })).status, 200);
+        assert.equal((await call(transaction, termWs.body.ingest_token,
+            { signed_transaction: 'synthetic-term2' })).status, 200);
+        assert.equal((await call(notification, null,
+            { signedPayload: 'synthetic-term1-refund-notification' })).status, 200);
+        assert.equal((await call(planPath, termWs.body.ingest_token)).body.state, 'plus');
 
         await SHARD_2.prepare('UPDATE workspaces SET created_at=? WHERE id=?')
             .bind('2000-01-01T00:00:00Z', reset.body.workspace_id).run();

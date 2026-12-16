@@ -1945,3 +1945,131 @@ final class RawHistoryBackfillTests: XCTestCase {
         }
     }
 }
+
+final class HostedBillingAPITests: XCTestCase {
+    func testHostedBillingStatusRequestBuildsGetWithBearerToken() throws {
+        let request = try APIClient.makeHostedBillingStatusRequest(
+            baseURL: "https://api.healthysync.app",
+            token: "hs_ingest_test"
+        )
+        XCTAssertEqual(request.httpMethod, "GET")
+        XCTAssertEqual(
+            request.url?.absoluteString,
+            "https://api.healthysync.app/api/hosted/billing/status"
+        )
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer hs_ingest_test")
+    }
+
+    func testAppleBillingTransactionRequestEncodesSignedTransaction() throws {
+        let request = try APIClient.makeAppleBillingTransactionRequest(
+            baseURL: "https://api.healthysync.app",
+            token: "hs_ingest_test",
+            signedTransaction: "header.payload.signature"
+        )
+        XCTAssertEqual(request.httpMethod, "POST")
+        XCTAssertEqual(
+            request.url?.absoluteString,
+            "https://api.healthysync.app/api/billing/apple/transaction"
+        )
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer hs_ingest_test")
+        let body = try XCTUnwrap(request.httpBody)
+        let json = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: body) as? [String: String]
+        )
+        XCTAssertEqual(json["signed_transaction"], "header.payload.signature")
+    }
+
+    func testHostedBillingPlanAppleProductIDsMatchServerCatalog() {
+        XCTAssertEqual(
+            HostedBillingPlanSlug.hostedMonthly.appleProductID,
+            "monthly"
+        )
+        XCTAssertEqual(
+            HostedBillingPlanSlug.hostedYearly.appleProductID,
+            "yearly_hosted_storage"
+        )
+    }
+
+    func testHostedBillingStatusDecodesGraceAndPlans() throws {
+        let payload = """
+        {
+          "workspace_id": "wk_test",
+          "enforcement_mode": "enforce",
+          "access_allowed": true,
+          "billing_status": "grace",
+          "billing_provider": "none",
+          "plan_slug": null,
+          "grace_ends_at": "2026-12-27T00:00:00+00:00",
+          "current_period_end": null,
+          "cancel_at_period_end": false,
+          "has_customer_portal": false,
+          "plans": [
+            {
+              "slug": "hosted_monthly",
+              "name": "Hosted Storage Monthly",
+              "price_cents": 500,
+              "currency": "USD",
+              "interval": "month",
+              "display_price": "$5/month",
+              "apple_product_id": "monthly"
+            },
+            {
+              "slug": "hosted_yearly",
+              "name": "Hosted Storage Yearly",
+              "price_cents": 1500,
+              "currency": "USD",
+              "interval": "year",
+              "display_price": "$15/year",
+              "apple_product_id": "yearly_hosted_storage"
+            }
+          ]
+        }
+        """
+        let decoded = try JSONDecoder().decode(
+            HostedBillingStatusResponse.self,
+            from: Data(payload.utf8)
+        )
+        XCTAssertEqual(decoded.billingStatus, .grace)
+        XCTAssertEqual(decoded.billingProvider, "none")
+        XCTAssertTrue(decoded.accessAllowed)
+        XCTAssertEqual(decoded.plans.count, 2)
+        XCTAssertEqual(decoded.plans[0].priceCents, 500)
+        XCTAssertEqual(
+            decoded.plans[0].appleProductID,
+            "monthly"
+        )
+        XCTAssertEqual(decoded.plans[1].priceCents, 1500)
+        XCTAssertEqual(
+            decoded.plans[1].appleProductID,
+            "yearly_hosted_storage"
+        )
+    }
+
+    func testAppleHostedPlanResponseDecodesWorkerPlanPayload() throws {
+        let payload = """
+        {
+          "workspace_id": "wk_test",
+          "state": "plus",
+          "paywall_enforced": true,
+          "billing_status": "active",
+          "billing_provider": "apple",
+          "access_allowed": true,
+          "plus_expires_at": "2027-12-16T00:00:00Z"
+        }
+        """
+        let decoded = try JSONDecoder().decode(
+            AppleHostedPlanResponse.self,
+            from: Data(payload.utf8)
+        )
+        XCTAssertEqual(decoded.state, "plus")
+        XCTAssertEqual(decoded.paywallEnforced, true)
+        XCTAssertEqual(decoded.accessAllowed, true)
+        XCTAssertEqual(decoded.plusExpiresAt, "2027-12-16T00:00:00Z")
+    }
+
+    func testPaymentRequiredErrorMessageMentionsPlans() {
+        let message = APIClientError.paymentRequired.userMessage
+        XCTAssertTrue(message.contains("$5/month"))
+        XCTAssertTrue(message.contains("$15/year"))
+    }
+}

@@ -39,6 +39,7 @@
 		110000000000000000000019 /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 110000000000000000000118 /* Security.framework */; };
 		11000000000000000000001A /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 110000000000000000000119 /* Assets.xcassets */; };
 		310000000000000000000001 /* SyncDiagnosticsUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 310000000000000000000002 /* SyncDiagnosticsUITests.swift */; };
+		31000000000000000000000E /* OnboardingUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 31000000000000000000000F /* OnboardingUITests.swift */; };
 		11000000000000000000001C /* SyncNowIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = 11000000000000000000011B /* SyncNowIntent.swift */; };
 		DC0000000000000000000001 /* DeviceCheckHooks.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC0000000000000000000002 /* DeviceCheckHooks.swift */; };
 		DC0000000000000000000003 /* DeviceCheckConsentUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC0000000000000000000004 /* DeviceCheckConsentUITests.swift */; };
@@ -100,12 +101,14 @@
 		110000000000000000000601 /* HealthSync.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = HealthSync.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		110000000000000000000602 /* HealthSyncTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = HealthSyncTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		310000000000000000000002 /* SyncDiagnosticsUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncDiagnosticsUITests.swift; sourceTree = "<group>"; };
+		31000000000000000000000F /* OnboardingUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingUITests.swift; sourceTree = "<group>"; };
 		310000000000000000000003 /* HealthSyncUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = HealthSyncUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		11000000000000000000011B /* SyncNowIntent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncNowIntent.swift; sourceTree = "<group>"; };
 		DC0000000000000000000002 /* DeviceCheckHooks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceCheckHooks.swift; sourceTree = "<group>"; };
 		DC0000000000000000000004 /* DeviceCheckConsentUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceCheckConsentUITests.swift; sourceTree = "<group>"; };
 		DC0000000000000000000006 /* DeviceCheckShortcutsUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceCheckShortcutsUITests.swift; sourceTree = "<group>"; };
 		11000000000000000000011C /* AppIntents.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AppIntents.framework; path = System/Library/Frameworks/AppIntents.framework; sourceTree = SDKROOT; };
+		11000000000000000000011D /* HostedStorage.storekit */ = {isa = PBXFileReference; lastKnownFileType = text; path = HostedStorage.storekit; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -141,6 +144,7 @@
 			isa = PBXGroup;
 			children = (
 				110000000000000000000802 /* HealthSync */,
+				11000000000000000000011D /* HostedStorage.storekit */,
 				110000000000000000000803 /* Tests */,
 				110000000000000000000809 /* Frameworks */,
 				110000000000000000000804 /* Products */,
@@ -200,6 +204,7 @@
 			isa = PBXGroup;
 			children = (
 				310000000000000000000002 /* SyncDiagnosticsUITests.swift */,
+				31000000000000000000000F /* OnboardingUITests.swift */,
 				DC0000000000000000000004 /* DeviceCheckConsentUITests.swift */,
 				DC0000000000000000000006 /* DeviceCheckShortcutsUITests.swift */,
 			);
@@ -430,6 +435,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				310000000000000000000001 /* SyncDiagnosticsUITests.swift in Sources */,
+				31000000000000000000000E /* OnboardingUITests.swift in Sources */,
 				DC0000000000000000000003 /* DeviceCheckConsentUITests.swift in Sources */,
 				DC0000000000000000000005 /* DeviceCheckShortcutsUITests.swift in Sources */,
 			);

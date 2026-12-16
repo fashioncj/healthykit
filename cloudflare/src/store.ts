@@ -18,7 +18,7 @@ export type Auth = {
 
 // An HttpError is an operating error: the client sees its status and its message.
 export class HttpError extends Error {
-    constructor(public status: number, message: string) {
+    constructor(public status: number, message: string, public extra?: Row) {
         super(message);
     }
 }
