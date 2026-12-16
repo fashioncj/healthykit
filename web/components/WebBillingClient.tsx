@@ -84,6 +84,7 @@ async function fetchWorkspaceBilling(
 
 function useWebBilling() {
   const [token, setToken] = useState("");
+  const [connectedToken, setConnectedToken] = useState("");
   const [status, setStatus] = useState<BillingStatusResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [actionBusy, setActionBusy] = useState<string | null>(null);
@@ -93,23 +94,34 @@ function useWebBilling() {
   const loadStatus = useCallback(async (rawToken: string, checkSessionId?: string | null) => {
     const trimmed = rawToken.trim();
     if (!trimmed) {
-      setError("Paste your Hosted Ingest Token from HealthSync Settings.");
+      setError("Paste your Hosted Agent Token from HealthSync Settings.");
       return;
     }
     setLoading(true);
     setError(null);
     try {
       const result = await fetchWorkspaceBilling(trimmed, checkSessionId);
+      setConnectedToken(trimmed);
       setStatus(result.billing);
       if (result.notice) setNotice(result.notice);
       sessionStorage.setItem(TOKEN_STORAGE_KEY, trimmed);
     } catch (err) {
+      setConnectedToken("");
       setStatus(null);
       setError(err instanceof Error ? err.message : "Could not load billing status.");
     } finally {
       setLoading(false);
     }
   }, []);
+
+  function updateToken(nextValue: string) {
+    setToken(nextValue);
+    if (connectedToken && nextValue.trim() !== connectedToken) {
+      setConnectedToken("");
+      setStatus(null);
+      setNotice(null);
+    }
+  }
 
   useEffect(() => {
     const saved = sessionStorage.getItem(TOKEN_STORAGE_KEY);
@@ -122,7 +134,8 @@ function useWebBilling() {
   }, [loadStatus]);
 
   return {
-    token, setToken, status, setStatus, loading, actionBusy, setActionBusy,
+    token, setToken, updateToken, connectedToken, setConnectedToken,
+    status, setStatus, loading, actionBusy, setActionBusy,
     error, setError, notice, setNotice, loadStatus
   };
 }
@@ -131,14 +144,14 @@ export function WebBillingClient() {
   const state = useWebBilling();
 
   async function startCheckout(plan: PlanSlug) {
-    if (!state.token.trim()) return;
+    if (!state.connectedToken) return;
     state.setActionBusy(plan);
     state.setError(null);
     try {
       const returnUrl = `${window.location.origin}/billing`;
       const result = await apiRequest<{ checkout_url: string }>(
         "/api/hosted/billing/checkout",
-        state.token.trim(),
+        state.connectedToken,
         { method: "POST", body: { plan, return_url: returnUrl } }
       );
       window.location.assign(result.checkout_url);
@@ -149,14 +162,14 @@ export function WebBillingClient() {
   }
 
   async function openPortal() {
-    if (!state.token.trim()) return;
+    if (!state.connectedToken) return;
     state.setActionBusy("portal");
     state.setError(null);
     try {
       const returnUrl = `${window.location.origin}/billing`;
       const result = await apiRequest<{ url: string }>(
         "/api/hosted/billing/portal",
-        state.token.trim(),
+        state.connectedToken,
         { method: "POST", body: { return_url: returnUrl } }
       );
       window.location.assign(result.url);
@@ -169,6 +182,7 @@ export function WebBillingClient() {
   function clearWorkspace() {
     sessionStorage.removeItem(TOKEN_STORAGE_KEY);
     state.setToken("");
+    state.setConnectedToken("");
     state.setStatus(null);
     state.setNotice(null);
     state.setError(null);
@@ -178,7 +192,7 @@ export function WebBillingClient() {
     <div className="kb-content" style={{ maxWidth: 760, margin: "0 auto", padding: "2rem 0 4rem" }}>
       <TokenForm
         token={state.token} loading={state.loading} connected={state.status !== null}
-        onChange={state.setToken} onSubmit={() => void state.loadStatus(state.token)}
+        onChange={state.updateToken} onSubmit={() => void state.loadStatus(state.token)}
         onClear={clearWorkspace}
       />
       {state.notice && <p className="kb-callout" role="status">{state.notice}</p>}
@@ -187,7 +201,7 @@ export function WebBillingClient() {
         <BillingStatusPanel
           status={state.status} actionBusy={state.actionBusy}
           onCheckout={(slug) => void startCheckout(slug)} onPortal={() => void openPortal()}
-          onRefresh={() => void state.loadStatus(state.token)}
+          onRefresh={() => void state.loadStatus(state.connectedToken)}
         />
       )}
     </div>
