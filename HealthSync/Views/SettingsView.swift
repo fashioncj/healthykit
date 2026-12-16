@@ -1117,6 +1117,14 @@ struct SettingsView: View {
                     .buttonStyle(SettingsActionButtonStyle(color: .secondary, filled: false))
                     .disabled(appState.isBillingBusy)
                 }
+                if let token = appState.hostedBillingTokenForCopy() {
+                    Button {
+                        copyToPasteboard(token)
+                    } label: {
+                        Label("Copy web billing token", systemImage: "key.fill")
+                    }
+                    .buttonStyle(SettingsActionButtonStyle(color: .secondary, filled: false))
+                }
             }
         }
     }

@@ -94,7 +94,7 @@ function useWebBilling() {
   const loadStatus = useCallback(async (rawToken: string, checkSessionId?: string | null) => {
     const trimmed = rawToken.trim();
     if (!trimmed) {
-      setError("Paste your Hosted Agent Token from HealthSync Settings.");
+      setError("Paste your Web Billing Token from HealthSync Settings.");
       return;
     }
     setLoading(true);
@@ -225,17 +225,17 @@ function TokenForm({
         <span>Web checkout via Dodo Payments</span>
       </div>
       <p>
-        Paste your Hosted Ingest Token from HealthSync on iPhone (Settings → Hosted Storage) to
-        check your server-verified entitlement or subscribe on the web. Your token stays in this
-        browser tab only and is never added to URLs.
+        Paste your Web Billing Token from HealthSync on iPhone (Settings → Hosted Storage → Copy
+        web billing token) to check your server-verified entitlement or subscribe on the web.
+        Your token stays in this browser tab only and is never added to URLs.
       </p>
       <div style={{ display: "flex", gap: "0.75rem", flexWrap: "wrap", marginTop: "1rem" }}>
         <input
           type="password"
           value={token}
           onChange={(e) => onChange(e.target.value)}
-          placeholder="Paste Hosted Ingest Token"
-          aria-label="Hosted Ingest Token"
+          placeholder="Paste Web Billing Token"
+          aria-label="Web Billing Token"
           style={{
             flex: "1 1 280px",
             padding: "0.75rem 0.9rem",

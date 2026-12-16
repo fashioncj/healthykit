@@ -1198,6 +1198,10 @@ final class AppState: ObservableObject {
         return false
     }
 
+    func hostedBillingTokenForCopy() -> String? {
+        hostedIngestTokenForBilling()
+    }
+
     private func hostedIngestTokenForBilling() -> String? {
         let token = (try? readUploadToken(for: .hostedHealthSync) ?? "")?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
