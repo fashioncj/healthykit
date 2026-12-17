@@ -2025,11 +2025,15 @@ final class UploadDestinationContractTests: XCTestCase {
 
 private final class NetworkRecordingURLProtocol: URLProtocol {
     private static let lock = NSLock()
-    private static var recorded: [String] = []
+    private static var recorded: [URLRequest] = []
     private static var delayedRejection: NetworkRecordingURLProtocol?
     private static var pausedResponses: [() -> Void] = []
     private static var pausesHostedReset = false
-    static var requests: [String] { lock.withLock { recorded } }
+    private static var hostedApplePlan = "plus"
+    static var requests: [String] {
+        lock.withLock { recorded.map { $0.url?.absoluteString ?? "" } }
+    }
+    static var requestMethods: [String?] { lock.withLock { recorded.map(\.httpMethod) } }
     static var hasDelayedRejection: Bool { lock.withLock { delayedRejection != nil } }
     static var pausedRequestCount: Int { lock.withLock { pausedResponses.count } }
     static func reset(pausesHostedReset: Bool = false) {
@@ -2038,7 +2042,12 @@ private final class NetworkRecordingURLProtocol: URLProtocol {
             delayedRejection = nil
             pausedResponses.removeAll()
             self.pausesHostedReset = pausesHostedReset
+            hostedApplePlan = "plus"
         }
+    }
+
+    static func setHostedApplePlan(_ state: String) {
+        lock.withLock { hostedApplePlan = state }
     }
 
     static func rejectDelayedUpload() {
@@ -2067,7 +2076,7 @@ private final class NetworkRecordingURLProtocol: URLProtocol {
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
-        Self.lock.withLock { Self.recorded.append(request.url?.absoluteString ?? "") }
+        Self.lock.withLock { Self.recorded.append(request) }
         guard let url = request.url else { return }
         let body: String
         let statusCode: Int
@@ -2092,6 +2101,13 @@ private final class NetworkRecordingURLProtocol: URLProtocol {
             body = #"{"workspace_id":"replacement","backend_url":"https://api.healthysync.app","#
                 + #""agent_endpoint":"https://api.healthysync.app/api/agent/health-data","#
                 + #""ingest_token":"replacement-ingest","agent_token":"replacement-agent"}"#
+        case ("api.healthysync.app", "/api/hosted/workspaces"):
+            body = #"{"workspace_id":"new-hosted","backend_url":"https://api.healthysync.app","#
+                + #""agent_endpoint":"https://api.healthysync.app/api/agent/health-data","#
+                + #""ingest_token":"new-ingest","agent_token":"new-agent"}"#
+        case ("api.healthysync.app", "/api/billing/apple/transaction"):
+            let state = Self.lock.withLock { Self.hostedApplePlan }
+            body = #"{"state":"\#(state)","access_allowed":true,"paywall_enforced":false}"#
         default:
             client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
             return
@@ -2123,6 +2139,7 @@ private final class MemoryKeychain: TokenProviding {
     var uploadAuthorizationKey: String?
     var hostedIngestToken: String?
     var hostedAgentToken: String?
+    var pendingHostedWorkspace: HostedWorkspaceProvisioningResponse?
 
     func readUploadToken(id: UUID) -> String? { tokens[id] }
     func saveUploadToken(_ token: String, id: UUID) { tokens[id] = token }
@@ -2132,6 +2149,12 @@ private final class MemoryKeychain: TokenProviding {
     func readHostedIngestToken() -> String? { hostedIngestToken }
     func readHostedAgentToken() -> String? { hostedAgentToken }
     func saveHostedAgentToken(_ token: String) { hostedAgentToken = token }
+    func readPendingHostedWorkspace() -> HostedWorkspaceProvisioningResponse? {
+        pendingHostedWorkspace
+    }
+    func savePendingHostedWorkspace(_ workspace: HostedWorkspaceProvisioningResponse?) {
+        pendingHostedWorkspace = workspace
+    }
 }
 
 @MainActor
@@ -2830,7 +2853,81 @@ final class StorageOptInAppStateTests: XCTestCase {
         let hosted = try await store.loadSettings()
         XCTAssertEqual(hosted.storageMode, .hostedHealthSync)
         XCTAssertEqual(
-            NetworkRecordingURLProtocol.requests, ["https://mine.example/api/apple-health/sync"]
+            NetworkRecordingURLProtocol.requests, [
+                "https://mine.example/api/apple-health/sync",
+                "\(AppSettings.hostedBackendURL)/api/hosted/billing/status",
+            ]
+        )
+        XCTAssertEqual(NetworkRecordingURLProtocol.requestMethods, ["POST", "GET"])
+    }
+
+    func testCancelledOnboardingPurchaseDoesNotCreateOrSelectHostedStorage() async throws {
+        let url = databaseURL()
+        let appState = makeAppState(databaseURL: url)
+        await appState.bootstrap()
+
+        let saved = await appState.createHostedStorageWithAppleIAP(plan: .hostedMonthly) { plan in
+            XCTAssertEqual(plan.appleProductID, "monthly")
+            return nil
+        }
+
+        XCTAssertFalse(saved)
+        XCTAssertNil(appState.settings.storageMode)
+        XCTAssertTrue(NetworkRecordingURLProtocol.requests.isEmpty)
+    }
+
+    func testExistingHostedWorkspaceDoesNotStartNewOnboardingPurchase() async {
+        let keychain = MemoryKeychain()
+        keychain.hostedIngestToken = "existing-ingest"
+        let appState = makeAppState(databaseURL: databaseURL(), keychain: keychain)
+        await appState.bootstrap()
+
+        let saved = await appState.createHostedStorageWithAppleIAP(plan: .hostedMonthly) { _ in
+            XCTFail("A saved hosted token must not start a new purchase.")
+            return nil
+        }
+
+        XCTAssertFalse(saved)
+        XCTAssertTrue(NetworkRecordingURLProtocol.requests.isEmpty)
+    }
+
+    func testNewHostedStorageWaitsForVerifiedPurchaseAndReusesPendingWorkspace() async throws {
+        let url = databaseURL()
+        let keychain = MemoryKeychain()
+        let appState = makeAppState(databaseURL: url, keychain: keychain)
+        await appState.bootstrap()
+        NetworkRecordingURLProtocol.setHostedApplePlan("free")
+        var finished = false
+        let purchase: (HostedBillingPlanSlug) async throws -> AppState.HostedOnboardingPurchase? = {
+            plan in
+            XCTAssertEqual(plan.appleProductID, "yearly_hosted_storage")
+            return .init(signedTransaction: "signed-test-transaction") { finished = true }
+        }
+
+        let unverified = await appState.createHostedStorageWithAppleIAP(
+            plan: .hostedYearly, purchase: purchase
+        )
+        XCTAssertFalse(unverified)
+        XCTAssertFalse(finished)
+        XCTAssertNil(appState.settings.storageMode)
+        XCTAssertFalse(appState.hasHostedIngestToken)
+        XCTAssertEqual(keychain.pendingHostedWorkspace?.workspaceID, "new-hosted")
+
+        NetworkRecordingURLProtocol.setHostedApplePlan("plus")
+        let resumed = makeAppState(databaseURL: url, keychain: keychain)
+        await resumed.bootstrap()
+        let verified = await resumed.createHostedStorageWithAppleIAP(
+            plan: .hostedYearly, purchase: purchase
+        )
+        XCTAssertTrue(verified)
+        XCTAssertTrue(finished)
+        XCTAssertEqual(resumed.settings.storageMode, .hostedHealthSync)
+        XCTAssertTrue(resumed.hasHostedIngestToken)
+        XCTAssertNil(keychain.pendingHostedWorkspace)
+        XCTAssertEqual(
+            NetworkRecordingURLProtocol.requests.compactMap { URL(string: $0)?.path }.prefix(3),
+            ["/api/hosted/workspaces", "/api/billing/apple/transaction",
+             "/api/billing/apple/transaction"]
         )
     }
 
@@ -3201,6 +3298,8 @@ private final class LockedMemoryKeychain: TokenProviding {
     func readHostedIngestToken() throws -> String? { nil }
     func readHostedAgentToken() throws -> String? { nil }
     func saveHostedAgentToken(_ token: String) {}
+    func readPendingHostedWorkspace() -> HostedWorkspaceProvisioningResponse? { nil }
+    func savePendingHostedWorkspace(_ workspace: HostedWorkspaceProvisioningResponse?) {}
 }
 
 @MainActor

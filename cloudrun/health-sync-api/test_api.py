@@ -226,3 +226,10 @@ def test_retry_preserves_cloudbase_duplicate_ack(setup):
     response = client.post(url, headers=U, json=payload)
     assert response.status_code == 200
     assert response.json() == ack
+
+
+def test_ready_uses_only_the_cloudbase_probe(setup):
+    client, storage = setup
+    assert sum(getattr(r, 'path', None) == '/ready' for r in client.app.routes) == 1
+    assert client.get('/ready').json() == {'ok': True}
+    assert storage.calls == [('healthbridge_read', {'p_kind': 'metric', 'p_limit': 1})]

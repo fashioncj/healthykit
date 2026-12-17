@@ -7,10 +7,11 @@ export const SITE_URL = (
 ).replace(/\/+$/, "");
 
 export const SITE_NAME = "HealthSync";
-export const APP_STORE_URL = "https://apps.apple.com/in/app/healthysync/id6776575569";
+export const APP_STORE_ID = "6776575569";
+export const APP_STORE_URL = `https://apps.apple.com/app/id${APP_STORE_ID}`;
 export const ORGANIZATION_ID = `${SITE_URL}/#organization`;
 export const WEBSITE_ID = `${SITE_URL}/#website`;
-export const GITHUB_URL = "https://github.com/megabyte0x/healthykit";
+export const GITHUB_URL = "https://github.com/megabyte0x/healthysync";
 export const CONTACT_EMAIL = "dev@megabyte.sh";
 
 assert(!SITE_URL.endsWith("/"), "SITE_URL must not end with a slash");

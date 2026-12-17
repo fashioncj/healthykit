@@ -143,6 +143,7 @@ def configure_personal_api(app):
         for route in app.router.routes
         if getattr(route, 'path', '')
         not in (
+            '/ready',  # Replace the SQL session probe with the CloudBase RPC probe.
             '/docs',
             '/redoc',
             '/openapi.json',

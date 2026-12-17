@@ -18,6 +18,7 @@ enum APIClientError: LocalizedError, Equatable {
     case missingBackendURL
     case missingToken
     case authRejected
+    case paymentRequired
     case routeEndpointUnsupported
     case transientFailure(String)
     case serverRejected(Int)
@@ -36,6 +37,9 @@ enum APIClientError: LocalizedError, Equatable {
         case .authRejected:
             "The saved backend token was rejected. For hosted storage, create hosted storage "
                 + "again; for your own backend, update the auth token."
+        case .paymentRequired:
+            "Hosted storage requires an active subscription ($5/month or $15/year). "
+                + "Open Settings to subscribe."
         case .routeEndpointUnsupported:
             "This backend does not support workout routes. Route sync is disabled for this "
                 + "destination until the app is updated."
@@ -108,6 +112,129 @@ struct HostedAgentTokenRefreshResponse: Codable, Equatable {
 
 struct HostedWorkspaceProvisioningRequest: Codable {
     let label: String?
+}
+
+enum HostedBillingPlanSlug: String, CaseIterable, Codable, Identifiable, Equatable {
+    case hostedMonthly = "hosted_monthly"
+    case hostedYearly = "hosted_yearly"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .hostedMonthly: "Monthly"
+        case .hostedYearly: "Annual"
+        }
+    }
+
+    var priceLabel: String {
+        switch self {
+        case .hostedMonthly: "$5/month"
+        case .hostedYearly: "$15/year"
+        }
+    }
+
+    var detailLabel: String {
+        switch self {
+        case .hostedMonthly: "Billed monthly"
+        case .hostedYearly: "Save 75% vs monthly"
+        }
+    }
+
+    var appleProductID: String {
+        switch self {
+        case .hostedMonthly: "monthly"
+        case .hostedYearly: "yearly_hosted_storage"
+        }
+    }
+
+    static let allAppleProductIDs = Set(allCases.map(\.appleProductID)).union([
+        "com.megabyte0x.HealthSync.plus.yearly",
+        "com.megabyte0x.HealthSync.plus.lifetime",
+    ])
+}
+
+enum HostedBillingStatusValue: String, Codable, Equatable {
+    case unpaid
+    case grace
+    case active
+    case pastDue = "past_due"
+    case onHold = "on_hold"
+    case paused
+    case cancelled
+    case expired
+}
+
+struct HostedBillingPlan: Codable, Equatable, Identifiable {
+    let slug: HostedBillingPlanSlug
+    let name: String
+    let priceCents: Int
+    let currency: String
+    let interval: String
+    let displayPrice: String
+    let appleProductID: String?
+
+    var id: String { slug.rawValue }
+
+    private enum CodingKeys: String, CodingKey {
+        case slug
+        case name
+        case priceCents = "price_cents"
+        case currency
+        case interval
+        case displayPrice = "display_price"
+        case appleProductID = "apple_product_id"
+    }
+}
+
+struct HostedBillingStatusResponse: Codable, Equatable {
+    let workspaceID: String
+    let enforcementMode: String
+    let accessAllowed: Bool
+    let billingStatus: HostedBillingStatusValue
+    let billingProvider: String?
+    let planSlug: HostedBillingPlanSlug?
+    let graceEndsAt: String?
+    let currentPeriodEnd: String?
+    let cancelAtPeriodEnd: Bool
+    let hasCustomerPortal: Bool
+    let plans: [HostedBillingPlan]
+
+    private enum CodingKeys: String, CodingKey {
+        case workspaceID = "workspace_id"
+        case enforcementMode = "enforcement_mode"
+        case accessAllowed = "access_allowed"
+        case billingStatus = "billing_status"
+        case billingProvider = "billing_provider"
+        case planSlug = "plan_slug"
+        case graceEndsAt = "grace_ends_at"
+        case currentPeriodEnd = "current_period_end"
+        case cancelAtPeriodEnd = "cancel_at_period_end"
+        case hasCustomerPortal = "has_customer_portal"
+        case plans
+    }
+}
+
+struct AppleBillingTransactionRequest: Codable {
+    let signedTransaction: String
+
+    private enum CodingKeys: String, CodingKey {
+        case signedTransaction = "signed_transaction"
+    }
+}
+
+struct AppleHostedPlanResponse: Codable, Equatable {
+    let state: String
+    let paywallEnforced: Bool?
+    let accessAllowed: Bool?
+    let plusExpiresAt: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case state
+        case paywallEnforced = "paywall_enforced"
+        case accessAllowed = "access_allowed"
+        case plusExpiresAt = "plus_expires_at"
+    }
 }
 
 protocol SyncUploading {
@@ -278,6 +405,47 @@ final class APIClient: SyncUploading, WorkoutRouteUploading {
         return request
     }
 
+    static func makeHostedBillingStatusRequest(
+        baseURL: String, token: String
+    ) throws -> URLRequest {
+        let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedToken.isEmpty else { throw APIClientError.missingToken }
+        let endpoint = try validatedRootURL(from: baseURL)
+            .appendingPathComponent("api")
+            .appendingPathComponent("hosted")
+            .appendingPathComponent("billing")
+            .appendingPathComponent("status")
+
+        var request = URLRequest(
+            url: endpoint,
+            cachePolicy: .useProtocolCachePolicy,
+            timeoutInterval: hostedRequestTimeoutSeconds
+        )
+        request.httpMethod = "GET"
+        request.setValue("Bearer \(trimmedToken)", forHTTPHeaderField: "Authorization")
+        return request
+    }
+
+    static func makeAppleBillingTransactionRequest(
+        baseURL: String, token: String, signedTransaction: String
+    ) throws -> URLRequest {
+        let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedToken.isEmpty else { throw APIClientError.missingToken }
+        let endpoint = try validatedRootURL(from: baseURL)
+            .appendingPathComponent("api")
+            .appendingPathComponent("billing")
+            .appendingPathComponent("apple")
+            .appendingPathComponent("transaction")
+
+        var request = postRequest(url: endpoint, timeoutSeconds: hostedRequestTimeoutSeconds)
+        request.setValue("Bearer \(trimmedToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try hostedRequestEncoder().encode(
+            AppleBillingTransactionRequest(signedTransaction: signedTransaction)
+        )
+        return request
+    }
+
     /// Builds a POST request with an explicit cache policy and timeout. The cache policy is the
     /// protocol default, written out so that the request never depends on Foundation's default.
     private static func postRequest(url: URL, timeoutSeconds: TimeInterval) -> URLRequest {
@@ -377,6 +545,9 @@ final class APIClient: SyncUploading, WorkoutRouteUploading {
         guard let httpResponse = response as? HTTPURLResponse else {
             throw APIClientError.invalidResponse
         }
+        if httpResponse.statusCode == 402 {
+            throw APIClientError.paymentRequired
+        }
         switch classify(statusCode: httpResponse.statusCode) {
         case .accepted:
             if data.isEmpty {
@@ -410,6 +581,9 @@ final class APIClient: SyncUploading, WorkoutRouteUploading {
         if httpResponse.statusCode == 404 {
             throw APIClientError.routeEndpointUnsupported
         }
+        if httpResponse.statusCode == 402 {
+            throw APIClientError.paymentRequired
+        }
         switch classify(statusCode: httpResponse.statusCode) {
         case .accepted:
             return
@@ -435,8 +609,9 @@ final class APIClient: SyncUploading, WorkoutRouteUploading {
         }
         if let apiError = error as? APIClientError {
             switch apiError {
-            case .authRejected, .routeEndpointUnsupported, .serverRejected, .noStorageDestination,
-                 .invalidBackendURL, .missingBackendURL, .missingToken, .invalidResponse:
+            case .authRejected, .paymentRequired, .routeEndpointUnsupported, .serverRejected,
+                 .noStorageDestination, .invalidBackendURL, .missingBackendURL, .missingToken,
+                 .invalidResponse:
                 throw apiError
             case .transientFailure:
                 return apiError
@@ -474,6 +649,22 @@ final class APIClient: SyncUploading, WorkoutRouteUploading {
         return try await hostedResponse(HostedWorkspaceProvisioningResponse.self, for: request)
     }
 
+    func fetchHostedBillingStatus(
+        baseURL: String, token: String
+    ) async throws -> HostedBillingStatusResponse {
+        let request = try Self.makeHostedBillingStatusRequest(baseURL: baseURL, token: token)
+        return try await hostedResponse(HostedBillingStatusResponse.self, for: request)
+    }
+
+    func submitAppleBillingTransaction(
+        baseURL: String, token: String, signedTransaction: String
+    ) async throws -> AppleHostedPlanResponse {
+        let request = try Self.makeAppleBillingTransactionRequest(
+            baseURL: baseURL, token: token, signedTransaction: signedTransaction
+        )
+        return try await hostedResponse(AppleHostedPlanResponse.self, for: request)
+    }
+
     /// Sends one hosted workspace request once, without retries, and decodes the response. A
     /// body that does not decode is an invalid response, and every non-accepted status other
     /// than an auth error is a rejection with its status code.
@@ -485,6 +676,9 @@ final class APIClient: SyncUploading, WorkoutRouteUploading {
             throw APIClientError.invalidResponse
         }
 
+        if httpResponse.statusCode == 402 {
+            throw APIClientError.paymentRequired
+        }
         switch Self.classify(statusCode: httpResponse.statusCode) {
         case .accepted:
             do {

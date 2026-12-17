@@ -201,6 +201,7 @@ struct SettingsView: View {
     @State private var storageModeDraft: StorageMode?
     @State private var backendURLDraft: String?
     @State private var tokenDraft = ""
+    @State private var selectedHostedPlan: HostedBillingPlanSlug = .hostedYearly
 
     /// The diagnostics card shows only the newest entries; older ones stay in the store.
     private static let diagnosticHistoryCountMax = 6
@@ -1043,6 +1044,8 @@ struct SettingsView: View {
 
             hostedStorageStatus
 
+            hostedBillingControls
+
             hostedStorageSetupButton
 
             hostedStorageMaintenanceButtons
@@ -1072,6 +1075,119 @@ struct SettingsView: View {
                     : "checkmark.circle.fill",
                 color: presentation.feedbackKind.color
             )
+        }
+    }
+
+    @ViewBuilder
+    private var hostedBillingControls: some View {
+        if appState.settings.storageMode == .hostedHealthSync,
+           let billing = appState.hostedBillingStatus {
+            VStack(alignment: .leading, spacing: 10) {
+                hostedBillingBanner(for: billing)
+
+                if let feedback = appState.billingFeedback {
+                    SettingsInfoBanner(
+                        text: feedback.message,
+                        systemImage: feedback.kind.systemImage,
+                        color: feedback.kind.color
+                    )
+                }
+
+                if billing.billingProvider == "apple" && billing.billingStatus == .active {
+                    Button {
+                        openURL(AppState.appleManageSubscriptionsURL)
+                    } label: {
+                        Label("Manage Apple Subscription", systemImage: "creditcard")
+                    }
+                    .buttonStyle(SettingsActionButtonStyle(
+                        color: HealthSyncTheme.primaryBlue, filled: false
+                    ))
+                    .disabled(appState.isBillingBusy)
+                }
+
+                if billing.billingStatus != .active && billing.billingStatus != .pastDue,
+                   billing.enforcementMode == "enforce" || billing.billingStatus == .grace {
+                    hostedPlanSubscribeControls
+                } else {
+                    Button {
+                        Task { await appState.restoreAppleHostedPurchases() }
+                    } label: {
+                        Label("Refresh subscription status", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(SettingsActionButtonStyle(color: .secondary, filled: false))
+                    .disabled(appState.isBillingBusy)
+                }
+                if let token = appState.hostedBillingTokenForCopy() {
+                    Button {
+                        copyToPasteboard(token)
+                    } label: {
+                        Label("Copy web billing token", systemImage: "key.fill")
+                    }
+                    .buttonStyle(SettingsActionButtonStyle(color: .secondary, filled: false))
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func hostedBillingBanner(for billing: HostedBillingStatusResponse) -> some View {
+        if billing.billingStatus == .grace {
+            SettingsInfoBanner(
+                text: "7-day grace period active. Subscribe ($5/month or $15/year) "
+                    + "to keep hosted storage syncing without interruption.",
+                systemImage: "clock.badge.exclamationmark",
+                color: HealthSyncTheme.warningOrange
+            )
+        } else if !billing.accessAllowed {
+            SettingsInfoBanner(
+                text: "Hosted storage subscription required ($5/month or $15/year).",
+                systemImage: "exclamationmark.triangle.fill",
+                color: HealthSyncTheme.primaryRed
+            )
+        } else if billing.billingStatus == .active {
+            let planText = billing.planSlug?.priceLabel ?? "Active"
+            let providerSuffix = billing.billingProvider == "dodo" ? " (Web)" : ""
+            SettingsInfoBanner(
+                text: "Hosted storage plan: \(planText)\(providerSuffix).",
+                systemImage: "checkmark.seal.fill",
+                color: HealthSyncTheme.successGreen
+            )
+        }
+    }
+
+    private var hostedPlanSubscribeControls: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Picker("Hosted plan", selection: $selectedHostedPlan) {
+                ForEach(HostedBillingPlanSlug.allCases) { plan in
+                    Text("\(plan.title) (\(plan.priceLabel))").tag(plan)
+                }
+            }
+            .pickerStyle(.segmented)
+            .disabled(appState.isBillingBusy)
+
+            Button {
+                Task {
+                    await appState.purchaseHostedPlanWithAppleIAP(plan: selectedHostedPlan)
+                }
+            } label: {
+                Label(
+                    "Subscribe (\(selectedHostedPlan.priceLabel))",
+                    systemImage: "creditcard.fill"
+                )
+            }
+            .buttonStyle(SettingsActionButtonStyle(
+                color: HealthSyncTheme.primaryBlue, filled: true
+            ))
+            .disabled(appState.isBillingBusy)
+            .accessibilityIdentifier("settings-hosted-subscribe-button")
+
+            Button {
+                Task { await appState.restoreAppleHostedPurchases() }
+            } label: {
+                Label("Restore Purchases", systemImage: "arrow.clockwise")
+            }
+            .buttonStyle(SettingsActionButtonStyle(color: .secondary, filled: false))
+            .disabled(appState.isBillingBusy)
         }
     }
 

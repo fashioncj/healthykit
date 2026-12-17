@@ -23,13 +23,20 @@ struct OnboardingDestinationView: View {
     @State private var tokenDraft = ""
     @State private var testedBackendURL: String?
     @State private var confirmedHosted = false
+    @State private var selectedHostedPlan: HostedBillingPlanSlug = .hostedYearly
 
     init(initialSettings: AppSettings) {
         _choice = State(initialValue: initialSettings.storageMode)
         _backendURL = State(initialValue: initialSettings.backendURL)
     }
 
-    private var isBusy: Bool { appState.isBusy || appState.isSavingSettings }
+    private var isBusy: Bool {
+        appState.isBusy || appState.isSavingSettings || appState.isBillingBusy
+    }
+
+    private var isHostedEntitled: Bool {
+        appState.hostedBillingStatus?.accessAllowed ?? false
+    }
 
     private var isConfirmed: Bool {
         guard let choice,
@@ -42,15 +49,12 @@ struct OnboardingDestinationView: View {
         case .customBackend:
             return testedBackendURL == backendURL && tokenDraft.isEmpty
         case .hostedHealthSync:
-            return confirmedHosted
+            return confirmedHosted || isHostedEntitled
         }
     }
 
     var body: some View {
-        ZStack {
-            HealthSyncTheme.backgroundGradient
-                .ignoresSafeArea()
-
+        ScrollViewReader { scroll in
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     VStack(alignment: .leading, spacing: 8) {
@@ -62,7 +66,6 @@ struct OnboardingDestinationView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .padding(.bottom, 4)
-
                     DestinationOptionCard(
                         title: StorageMode.customBackend.label,
                         detail: OnboardingDestinationCopy.ownBackend,
@@ -89,26 +92,33 @@ struct OnboardingDestinationView: View {
 
                     if choice == .hostedHealthSync {
                         hostedExplanation
+                            .id(StorageMode.hostedHealthSync)
                     }
                 }
                 .padding(24)
             }
             .scrollDismissesKeyboard(.interactively)
-        }
-        .safeAreaInset(edge: .bottom) {
-            NavigationLink(value: OnboardingStep.healthData) {
-                Text(isConfirmed ? "Continue" : "Confirm a destination to continue")
+            .safeAreaInset(edge: .bottom) {
+                NavigationLink(value: OnboardingStep.healthData) {
+                    Text(isConfirmed ? "Continue" : "Confirm a destination to continue")
+                }
+                .buttonStyle(HealthSyncTheme.PrimaryButtonStyle(
+                    isBusy: isBusy,
+                    gradient: continueGradient
+                ))
+                .disabled(!isConfirmed || isBusy)
+                .padding(.horizontal, 24)
+                .padding(.bottom, 8)
+                .accessibilityIdentifier("onboarding-destination-continue")
             }
-            .buttonStyle(HealthSyncTheme.PrimaryButtonStyle(
-                isBusy: isBusy,
-                gradient: continueGradient
-            ))
-            .disabled(!isConfirmed || isBusy)
-            .padding(.horizontal, 24)
-            .padding(.bottom, 8)
-            .accessibilityIdentifier("onboarding-destination-continue")
+            .onChange(of: choice, initial: true) { oldChoice, newChoice in
+                if oldChoice != newChoice { appState.lastError = nil }
+                if newChoice == .hostedHealthSync {
+                    scroll.scrollTo(StorageMode.hostedHealthSync, anchor: .bottom)
+                }
+            }
         }
-        .onChange(of: choice) { _, _ in appState.lastError = nil }
+        .background { HealthSyncTheme.backgroundGradient.ignoresSafeArea() }
         .navigationTitle("Storage Destination")
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(isBusy)
@@ -189,32 +199,87 @@ struct OnboardingDestinationView: View {
                     \(UploadConfiguration.host(of: AppSettings.hostedBackendURL)).
                     """)
             } else {
-                Button {
-                    Task {
-                        if appState.hasHostedIngestToken {
-                            confirmedHosted = await appState.useHostedStorage()
-                        } else {
-                            confirmedHosted = await appState.createHostedStorage()
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 8) {
-                        if isBusy {
-                            ProgressView().tint(.white)
-                        }
-                        Text(hostedButtonTitle)
-                    }
-                }
-                .buttonStyle(HealthSyncTheme.PrimaryButtonStyle(
-                    isBusy: isBusy,
-                    gradient: HealthSyncTheme.stepsGradient
-                ))
-                .disabled(isBusy)
-                .accessibilityIdentifier("onboarding-create-hosted-storage")
+                hostedPlanPicker
+                hostedActionButtons
                 errorMessage
             }
         }
         .healthCardStyle(padding: 16)
+    }
+
+    private var hostedPlanPicker: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Choose a hosted storage plan")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+
+            ForEach(HostedBillingPlanSlug.allCases) { plan in
+                HostedPlanOptionRow(
+                    plan: plan,
+                    isSelected: selectedHostedPlan == plan
+                ) { selectedHostedPlan = plan }
+                .disabled(isBusy)
+                .accessibilityIdentifier("onboarding-hosted-plan-\(plan.rawValue)")
+            }
+        }
+    }
+
+    private var hostedActionButtons: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Button {
+                Task { await handleHostedSelection() }
+            } label: {
+                HStack(spacing: 8) {
+                    if isBusy {
+                        ProgressView().tint(.white)
+                    }
+                    Text(hostedButtonTitle)
+                }
+            }
+            .buttonStyle(HealthSyncTheme.PrimaryButtonStyle(
+                isBusy: isBusy,
+                gradient: HealthSyncTheme.stepsGradient
+            ))
+            .disabled(isBusy)
+            .accessibilityIdentifier("onboarding-create-hosted-storage")
+
+            if appState.hostedBillingStatus?.accessAllowed == false {
+                Button {
+                    Task {
+                        if await appState.restoreAppleHostedPurchases() {
+                            confirmedHosted = true
+                        }
+                    }
+                } label: {
+                    Label("Restore Purchases / Refresh Status", systemImage: "arrow.clockwise")
+                        .font(.footnote.weight(.semibold))
+                }
+                .disabled(isBusy)
+                .accessibilityIdentifier("onboarding-hosted-restore-purchases")
+            }
+        }
+    }
+
+    private func handleHostedSelection() async {
+        guard appState.hasHostedIngestToken else {
+            confirmedHosted = await appState.createHostedStorageWithAppleIAP(
+                plan: selectedHostedPlan
+            )
+            return
+        }
+        guard await appState.useHostedStorage() else { return }
+
+        guard let billing = await appState.refreshHostedBillingStatus() else {
+            appState.lastError = "Could not verify hosted storage billing status. Try again."
+            return
+        }
+        if !billing.accessAllowed {
+            if await appState.purchaseHostedPlanWithAppleIAP(plan: selectedHostedPlan) {
+                confirmedHosted = true
+            }
+            return
+        }
+        confirmedHosted = true
     }
 
     private var continueGradient: LinearGradient {
@@ -229,10 +294,13 @@ struct OnboardingDestinationView: View {
         if isBusy {
             return "Saving…"
         }
+        if appState.hostedBillingStatus?.accessAllowed == false {
+            return "Subscribe (\(selectedHostedPlan.priceLabel))"
+        }
         if appState.hasHostedIngestToken {
             return "Use Hosted Storage"
         }
-        return "Create Hosted Storage"
+        return "Create Hosted Storage (\(selectedHostedPlan.priceLabel))"
     }
 
     @ViewBuilder
@@ -250,6 +318,43 @@ struct OnboardingDestinationView: View {
             .font(.footnote.weight(.medium))
             .foregroundStyle(HealthSyncTheme.successGreen)
             .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+private struct HostedPlanOptionRow: View {
+    let plan: HostedBillingPlanSlug
+    let isSelected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Image(systemName: isSelected ? "largecircle.fill.circle" : "circle")
+                    .foregroundStyle(isSelected ? HealthSyncTheme.primaryBlue : .secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(plan.title) — \(plan.priceLabel)")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    Text(plan.detailLabel)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(10)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(isSelected ? HealthSyncTheme.primaryBlue.opacity(0.08) : Color.clear)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(
+                        isSelected ? HealthSyncTheme.primaryBlue : Color(uiColor: .separator),
+                        lineWidth: isSelected ? 1.5 : 0.5
+                    )
+            )
+        }
+        .buttonStyle(.plain)
     }
 }
 

@@ -56,6 +56,9 @@ jobs:
       - name: Install the website's packages
         working-directory: web
         run: npm ci --no-audit --no-fund
+      - name: Install the Worker's packages
+        working-directory: cloudflare
+        run: npm ci --no-audit --no-fund
       - name: Test and type-check the Worker
         working-directory: cloudflare
         run: |
