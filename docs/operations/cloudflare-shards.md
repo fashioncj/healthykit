@@ -6,6 +6,8 @@
 
 `DIRECTORY` stores routing state, workspace → binding and state, token HMAC → workspace, legacy request admissions, and move journals. The hash is only a locator: the selected shard verifies kind, workspace and revocation, and still checks authorization in the same transaction as writes. The Worker registers a route before returning newly issued tokens; a failed/ambiguous issue may leave an inert directory entry but does not grant access. Do not retire the existing HMAC secret, rewrite opaque tokens, or change the public endpoint.
 
+> **Retired (Dec 19, 2026).** Every workspace was moved off `DB` with `move-retain-source`, routes and uploads were verified, and the original `healthsync-hosted` database (`d66fac78-…`) was deleted. The Worker no longer needs a `DB` binding: `/health` checks the directory and every bound shard, and a route left on `DB` fails closed with `503`. The paragraphs below describe the cutover as it ran. The `DB` entry in an admin config now points at the empty `healthsync-hosted-stub`.
+
 `DB` is the original `healthsync-hosted`, initially read-only through this Worker. Existing workspaces remain readable there without updating token-use timestamps or summary-cache state. They resume uploads on the destination once moved; merely deploying the new Worker **does not fix uploads for an unmoved legacy workspace**. Start with affected active workspaces, then move the remainder in batches. New workspaces provision on the smallest eligible shard below **8 GB** (D1 `size_after`), never on `DB` by default. The threshold reserves shard headroom; it is not a quota or a hard reservation. Alert before it is reached, stop assigning new workspaces to a pressured shard with `shards.provision=0`, and add bindings or rebalance before the physical D1 limit. Existing workspaces continue ingest on writable shards until that physical limit.
 
 Health rows, syncs, devices, token records and tombstones stay together by workspace. Aggregates and reads keep the existing API; nothing is downsampled. A single workspace must fit on a D1 database, including indexes and write headroom. A workspace that outgrows an empty shard needs finer-grained partitioning; adding more workspace shards alone cannot solve that case. Size each candidate before moving it; if unknown, rehearse with its maximum expected synthetic volume.
@@ -57,6 +59,8 @@ Record the three returned IDs in the release config, replacing the corresponding
 "$wrangler" d1 migrations apply SHARD_2 --config "$cfg" --remote
 ```
 
+> The operator scripts named below (`shard-admin.mjs`, `workspace-migration.mjs`, `batch-moves.mjs`) are no longer on `main`, so they never ship with the Worker. Run them from a checkout of commit `687e1ea5ef40`; see [d1-v2-cutover.md](d1-v2-cutover.md).
+
 Create a mode-0600 operator JSON config at `$PWD/.healthsync-backups/shards-admin.json` (directory mode 0700). It must contain the same `account_id`, `compatibility_date` and exactly those four `d1_databases` entries (binding, name, real ID), with `"remote": true` on each. Use the pinned Wrangler; remote bindings start a Wrangler preview proxy. Do not set remote bindings in the release config. Run only one admin process at a time, on a trusted host; its process memory sees copied data. The CLI emits only table counts and state, not row values or digests.
 
 ### Brief global freeze, then per-workspace moves (Option C)
@@ -85,6 +89,12 @@ For the approved rollout the databases already exist and the shard schemas are i
    ```
 
    New requests for just that workspace return `503` with `Retry-After` while its route is `moving`; other workspaces stay available. The mover takes a source fingerprint, locks admission, waits two minutes, and requires that every admitted Worker request has completed before comparing a second source fingerprint. Request admissions do not expire: a wall-clock delay alone is not proof of drain. An undrained or stranded admission is a stop condition; do not remove a record without independent evidence that its request terminated. The mover also compares the source stream during copy to the drained fingerprint. Schedule using drain and the additional source scans, not copy throughput alone. This protocol assumes the original D1 has no external writers; do not re-enable legacy writes or provisioning. Verify each moved route and upload availability before starting the next move. Stop on any failure or runbook discrepancy.
+
+   For a large backlog, `move-retain-source-many` runs the same per-workspace protocol for several workspaces at once from a plan file with one `WORKSPACE TARGET` per line (at most 16 at a time). Size the plan against each destination's headroom before starting. It prints one JSON line per finished move and starts no new move after the first failure; moves already running finish. Treat any failed line as a stop condition and handle that workspace as an interrupted move below. Verify routes and upload availability for the batch once it ends.
+
+   ```sh
+   node cloudflare/scripts/shard-admin.mjs --team-approved-remote "$admin_cfg" move-retain-source-many "$plan_file" 8
+   ```
 
 5. Once all moves and upload checks are complete, have the issuing principal revoke the temporary scoped token. Confirm the revoked token is rejected using a read-only verification request, then remove its local file. Do not log the token or use a failed revocation as evidence it is inactive.
 
