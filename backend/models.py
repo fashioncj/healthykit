@@ -359,3 +359,12 @@ class HealthWorkoutRouteDeletionExportRecord(Base):
     export_id: Mapped[str] = mapped_column(String(36), primary_key=True)
     content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+# Added by Health Bridge: immutable HealthKit UUID deletion tombstones.
+class DeletionTombstone(Base):
+    __tablename__ = "deletion_tombstones"
+    workspace_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    device_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(16), primary_key=True)
+    id: Mapped[str] = mapped_column(String(256), primary_key=True)

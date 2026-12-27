@@ -8,3 +8,6 @@
 !backend/alembic/script.py.mako
 !backend/alembic/versions/*.py
 !backend/scripts/*.py
+!requirements.lock.txt
+!deploy/Dockerfile.server
+!bridge/*.py
