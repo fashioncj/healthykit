@@ -5,7 +5,7 @@ import httpx
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from backend.database import create_engine_for_url
-from backend.models import Base
+from backend.healthbridge import Base
 ROOT=Path(__file__).resolve().parents[1]
 
 async def query(base):

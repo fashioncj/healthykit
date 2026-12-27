@@ -20,6 +20,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response, st
 from sqlalchemy.orm import Session, sessionmaker
 
 from . import repository as sql_repository
+from .healthbridge import DeletionTombstone, protected_upload
 from .auth import (
     AuthContext,
     bearer_token,
@@ -30,8 +31,6 @@ from .auth import (
 from .config import Settings
 from .database import create_engine_for_url, create_session_factory
 from .repository import (
-    list_workout_routes,
-    persist_workout_route_part,
     provision_hosted_workspace,
     readiness_check,
     reset_hosted_workspace,
@@ -130,7 +129,7 @@ def create_app_dependencies(
             return storage_adapter.resolve_auth(authorization, "agent_read")
         token = bearer_token(authorization)
         token_bytes = token.encode("utf-8")
-        api_token_bytes = settings.api_token.encode("utf-8")
+        api_token_bytes = (settings.read_token or settings.api_token).encode("utf-8")
         # Compare in constant time so that response timing does not leak the token.
         if not secrets.compare_digest(token_bytes, api_token_bytes):
             raise invalid_bearer_token_error()
@@ -161,6 +160,10 @@ def create_app_dependencies(
     ) -> AuthContext:
         if storage_adapter is not None:
             return storage_adapter.resolve_auth(authorization, "agent_read")
+        if settings.read_token:
+            token = bearer_token(authorization)
+            if secrets.compare_digest(token.encode(), settings.read_token.encode()):
+                return AuthContext(settings.self_hosted_workspace_id, "agent_read")
         return resolve_agent_auth(db, settings, authorization)
 
     return AppDependencies(
@@ -247,6 +250,7 @@ def create_app_register_hosted_routes(
         db: Session = Depends(dependencies.get_db),
     ) -> HostedWorkspaceResponse:
         require_hosted_workspace(settings, auth)
+        db.query(DeletionTombstone).filter_by(workspace_id=auth.workspace_id).delete()
         return reset_hosted_workspace(db, settings, auth.workspace_id, payload.label)
 
     @app.post("/api/hosted/agent-token", response_model=HostedAgentTokenResponse)
@@ -273,7 +277,11 @@ def create_app_register_upload_routes(app: FastAPI, dependencies: AppDependencie
                 status_code=SYNC_PAYLOAD_TOO_LARGE_STATUS_CODE,
                 detail="Too many records",
             )
-        result = dependencies.repository.persist_sync_payload(
+        upload = (
+            protected_upload if dependencies.repository is sql_repository
+            else dependencies.repository.persist_sync_payload
+        )
+        result = upload(
             db,
             payload,
             x_app_version,
@@ -292,7 +300,7 @@ def create_app_register_upload_routes(app: FastAPI, dependencies: AppDependencie
         x_app_version: Annotated[str | None, Header(alias="X-App-Version")] = None,
     ) -> WorkoutRouteUploadResult:
         try:
-            return persist_workout_route_part(
+            return dependencies.repository.persist_workout_route_part(
                 db,
                 payload,
                 auth.workspace_id,
@@ -376,7 +384,7 @@ def create_app_register_self_hosted_route_and_sync_routes(
         db: Session = Depends(dependencies.get_db),
         device_id: str | None = None,
     ) -> WorkoutRouteListResponse:
-        return list_workout_routes(
+        return dependencies.repository.list_workout_routes(
             db,
             workspace_id=auth.workspace_id,
             workout_id=workout_id,

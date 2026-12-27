@@ -11,7 +11,10 @@ from backend.schemas import (AgentHealthDataResponse, MetricListResponse, Workou
 from models import Batch
 
 
-class CloudBaseStorage:
+from route_store import RouteStorage
+
+
+class CloudBaseStorage(RouteStorage):
     workspace_id = 'self_hosted'
 
     def __init__(self, gateway, settings):
@@ -50,7 +53,7 @@ class CloudBaseStorage:
         digest = hashlib.sha256(
             json.dumps(data, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode()
         ).hexdigest()
-        result = self._rpc('healthbridge_ingest', {'p_batch': data, 'p_hash': digest})
+        result = self._rpc('healthbridge_ingest_bulk', {'p_batch': data, 'p_hash': digest})
         if result.get('ok') is not True:
             raise HTTPException(503, 'Invalid storage acknowledgement')
         return UploadResult.model_validate(result)

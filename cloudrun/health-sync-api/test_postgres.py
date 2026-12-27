@@ -51,7 +51,7 @@ def cluster(tmp_path):
 
 def ingest(conn, batch):
     body = json.dumps(batch, sort_keys=True)
-    return conn.execute("SELECT healthbridge_ingest(%s::jsonb,%s)",
+    return conn.execute("SELECT healthbridge_ingest_bulk(%s::jsonb,%s)",
                         (body, sha256(body.encode()).hexdigest())).fetchone()[0]
 
 
@@ -146,3 +146,80 @@ def test_digest_snapshot_during_write(database):
     assert after["metrics"][0]["id"] == "a"
     assert after["metric_daily_summaries"][0]["total_value"] == 511
     assert after["metric_daily_summaries"][0]["sample_count"] == 502
+
+
+class LocalRPC:
+    def __init__(self, conn):
+        self.conn = conn
+        self.race = True
+
+    async def rpc(self, name, args):
+        from psycopg.types.json import Jsonb
+        from psycopg import sql
+        if name == "healthbridge_route_commit" and self.race:
+            self.race = False
+            return {"ok": False}
+        params = [Jsonb(v) if k in ("p_remove", "p_put","p_batch") else v
+                  for k,v in args.items()]
+        call = sql.SQL("select public.{}({})").format(
+            sql.Identifier(name), sql.SQL(",").join(
+                sql.SQL("{} => %s").format(sql.Identifier(k)) for k in args
+            )
+        )
+        return self.conn.execute(call, params).fetchone()[0]
+
+
+def test_cloudbase_route_roundtrip(database):
+    from fastapi.testclient import TestClient
+    from app import Settings, create_app
+    from test_api import U, R
+    conn, _ = database
+    storage = LocalRPC(conn)
+    settings = Settings("https://example.invalid", "test", "u"*43, "r"*43)
+    path = "/api/apple-health/routes"
+    read = "/api/apple-health/workouts/w1/route"
+    part = dict(device_id="d", export_id=str(uuid4()), route_id="r", workout_id="w1",
+                part=1, parts=2, points=[dict(t="2026-05-31T10:00:00Z",lat=12.9,lon=77.6)])
+    with TestClient(create_app(settings, storage)) as c:
+        assert c.post(path, headers=R, json=part).status_code == 403
+        assert c.post(path, headers=U, json=part).json()["completed"] == 0
+        assert not storage.race
+        assert c.get(read, headers=R).json()["items"] == []
+    with TestClient(create_app(settings, storage)) as c:
+        assert c.post(path, headers=U, json=part).json()["duplicates"] == 1
+        assert c.post(path, headers=U, json=dict(part, points=part["points"]*2)).status_code == 409
+        final = dict(part, part=2)
+        assert c.post(path, headers=U, json=final).json()["completed"] == 1
+        assert c.post(path, headers=U, json=final).json()["duplicates"] == 1
+        assert c.get(read, headers=U).status_code == 403
+        assert len(c.get(read, headers=R).json()["items"][0]["points"]) == 2
+        assert not c.get(read+"?device_id=other", headers=R).json()["items"]
+        delete = dict(device_id="d", export_id=str(uuid4()), deleted_route_ids=["r"])
+        assert c.post(path, headers=U, json=delete).json()["deleted"] == 1
+        assert c.post(path, headers=U, json=delete).json()["duplicates"] == 1
+        assert c.post(path, headers=U, json=final).json()["duplicates"] == 1
+        assert not c.get(read, headers=R).json()["items"]
+
+
+def test_gateway_limit_and_legacy_replay(database):
+    from fastapi.testclient import TestClient
+    from app import Settings, create_app
+    from test_api import U
+    conn, _ = database
+    batch = sample()
+    body = json.dumps(batch, sort_keys=True)
+    conn.execute("select healthbridge_ingest(%s::jsonb,%s)",
+                 (body, sha256(body.encode()).hexdigest()))
+    assert ingest(conn, batch)["duplicates"] == 1
+    replacement = dict(batch, export_id=str(uuid4()),
+                       deletions=[dict(kind="metric", id=batch["metrics"][0]["id"])])
+    assert ingest(conn, replacement) == dict(ok=True, received=1, duplicates=0, deleted=1)
+    batch["metrics"] = [dict(batch["metrics"][0], id=str(i)) for i in range(10000)]
+    batch["export_id"] = str(uuid4())
+    settings = Settings("https://example.invalid", "test", "u"*43, "r"*43)
+    with TestClient(create_app(settings, LocalRPC(conn))) as c:
+        r = c.post("/api/apple-health/sync", headers=U, json=batch)
+        assert r.json() == dict(ok=True, received=10000, duplicates=0, deleted=0)
+    with database[1]() as verify:
+        count = verify.execute("SELECT count(*) FROM healthbridge_records").fetchone()[0]
+        assert count == 10001

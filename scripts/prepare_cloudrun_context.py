@@ -10,7 +10,7 @@ if target.exists():
 target.mkdir(parents=True)
 service = root / 'cloudrun/health-sync-api'
 for name in ('app.py','models.py','main.py','remote_mcp.py','oauth_store.py','official_storage.py',
-             'Dockerfile','.dockerignore','requirements.txt'):
+             'route_store.py','Dockerfile','.dockerignore','requirements.txt'):
     shutil.copy2(service/name, target/name)
 # No repository history, env, caches, migrations, samples or private files enter the image.
 for source in (root/'backend').glob('*.py'):

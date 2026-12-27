@@ -136,7 +136,6 @@ def create_app(settings=None,gateway=None):
 
 def configure_personal_api(app):
     app.docs_url = app.redoc_url = app.openapi_url = None
-    # GPS routes require SQLAlchemy storage. A 404 lets the iOS client disable route sync.
     # Keep API docs disabled and preserve existing single-owner service exposure.
     app.router.routes = [
         route
@@ -148,8 +147,6 @@ def configure_personal_api(app):
             '/redoc',
             '/openapi.json',
             '/docs/oauth2-redirect',
-            '/api/apple-health/routes',
-            '/api/apple-health/workouts/{workout_id}/route',
         )
         and not getattr(route, 'path', '').startswith('/api/hosted/')
     ]

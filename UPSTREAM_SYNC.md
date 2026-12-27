@@ -8,7 +8,13 @@
 - 保留完整上游历史和 Apache-2.0 许可证；基线后的自有提交记录 HealthKit 和 CloudBase 定制。
 - main：经过验证的自有版本。初始自有版本标签 `healthbridge-cloudbase-v0.1.0`。
 
-## 每小时检查官方上传兼容性
+## 主干同步和部署核对
+
+保留官方提交历史。只在隔离分支将自有补丁 rebase 到官方 main，核对完整树后保留已发布历史，禁止强推。优先复用官方客户端、模型、协议、仓储和轨迹算法。共享 CloudBase 继续使用数据库网关，禁止将官方 Alembic 的全局权限迁移用于现有共享库。
+
+设置 HEALTHSYNC_UPSTREAM_REF 为本次官方完整 SHA，执行 scripts/check_backend_release.sh。脚本会核对祖先关系及补丁范围。逐项审查差异，新功能要核对生产调用路径及存储行为。为 PostgreSQL 测试提供隔离的 initdb、pg_ctl 和 psycopg，并设置 TEST_CLOUDBASE_POSTGRES=1。分别记录已合并、已测试和已上线的功能。
+
+## 每日检查官方上传兼容性
 
 Codex 在临时克隆中比较官方 main、自有 main 和上次验证成功的生产版本。检查后端实现、依赖、上传路由、鉴权、请求及响应模型和 iOS 序列化代码。仅有界面、文档或网站变化时跳过发布。客户端协议单独变动时也要验证，按需适配后端。
 

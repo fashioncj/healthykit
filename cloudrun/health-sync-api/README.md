@@ -1,6 +1,6 @@
 # HealthSync on Tencent CloudBase
 
-This deployment runs the upstream HealthSync API with a CloudBase PostgreSQL storage adapter in a single self-hosted workspace. This option does not modify the hosted Cloudflare service. Hosted provisioning and GPS route endpoints are unavailable. The optional remote MCP server provides read-only access through Casdoor OAuth.
+This deployment runs the upstream HealthSync API with a CloudBase PostgreSQL storage adapter in a single self-hosted workspace. This option does not modify the hosted Cloudflare service. Hosted provisioning is disabled. The official GPS endpoints use the same private CloudBase PostgreSQL database. The route adapter runs upstream assembly on a scoped in-memory snapshot and commits changes using a per-device revision check. The optional remote MCP server provides read-only access through Casdoor OAuth.
 
 1. Create a dedicated CloudBase PostgreSQL environment. Apply the SQL files in `cloudbase/migrations/` in filename order using an administrative migration connection.
 2. From the repository root run `python3 scripts/prepare_cloudrun_context.py /tmp/healthsync-cloudrun`. Deploy that directory as a CloudBase Run container on port 8080 with a readiness probe at `/ready`.
@@ -42,3 +42,10 @@ For integration tests install the backend requirements and put PostgreSQL's init
 ```sh
 TEST_CLOUDBASE_POSTGRES=1 python -m pytest -q cloudrun/health-sync-api/test_postgres.py
 ```
+
+
+Apply the additive healthbridge_bulk_routes migration before deploying the new container.
+It adds a set-based upload RPC, route tables and service-only RPCs. The previous ingest RPC
+is retained for rollback. The existing 4 MiB body limit still applies to the 10,000-record
+limit. Keep point arrays out of access logs. Large completed exports must also fit the
+database gateway request and response limits.

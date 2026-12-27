@@ -37,6 +37,8 @@ class Gateway:
                 'metric_daily_summaries': summaries, 'workout_daily_summaries': [],
                 'catalog': catalog(),
             }
+        if name == "healthbridge_route_list":
+            return {"items": []}
         items=self.items if args['p_kind']=='metric' else []
         if args.get('p_device') and args['p_device']!='test-phone':items=[]
         off,limit=args.get('p_offset',0),args.get('p_limit',100)
@@ -86,8 +88,8 @@ def test_official_read_routes_preserve_read_only_token_and_device_filter():
             == 422
         )
         assert client.post('/api/hosted/workspaces',json={}).status_code==404
-        assert client.post('/api/apple-health/routes', headers=U, json={}).status_code == 404
-        assert client.get('/api/apple-health/workouts/test/route', headers=R).status_code == 404
+        assert client.post('/api/apple-health/routes', headers=U, json={}).status_code == 422
+        assert client.get('/api/apple-health/workouts/test/route', headers=R).status_code == 200
 
 def test_http_handlers_come_from_upstream_backend():
     app=create_app(Settings('https://example.invalid','db','u'*43,'r'*43),Gateway())

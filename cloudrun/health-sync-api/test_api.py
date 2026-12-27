@@ -8,7 +8,7 @@ class Storage:
     def __init__(self):self.calls=[]
     async def rpc(self,name,args):
         self.calls.append((name,args))
-        if name == 'healthbridge_ingest':
+        if name == 'healthbridge_ingest_bulk':
             return {
                 'ok': True,
                 'received': len(args['p_batch']['metrics']),
@@ -98,7 +98,7 @@ def test_invalid_payload_is_rejected_without_echoing_sample(setup,change):
     elif change=='reversed':p['metrics'][0]['end_at']='2025-01-01T00:00:00Z'
     elif change=='bad_zone':p['timezone']='invalid/not-a-zone'
     elif change=='nan':p['metrics'][0]['value']='NaN'
-    else:p['metrics']=p['metrics']*1001
+    else:p['metrics']=p['metrics']*10001
     r=c.post('/api/apple-health/sync',json=p,headers=U)
     assert (
         r.status_code == 422

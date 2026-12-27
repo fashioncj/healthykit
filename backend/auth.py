@@ -72,8 +72,6 @@ def resolve_sync_auth(db: Session, settings: Settings, authorization: str | None
 def resolve_agent_auth(db: Session, settings: Settings, authorization: str | None) -> AuthContext:
     token = bearer_token(authorization)
     assert token, "bearer_token never returns an empty token."
-    if settings.read_token and secrets.compare_digest(token.encode(), settings.read_token.encode()):
-        return AuthContext(settings.self_hosted_workspace_id, TOKEN_KIND_AGENT_READ)
     context = resolve_access_token(db, settings, token, expected_kind=TOKEN_KIND_AGENT_READ)
     assert not context.self_hosted
     return context

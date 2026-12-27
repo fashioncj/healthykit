@@ -4,6 +4,9 @@ set -eu
 cd "$(dirname "$0")/.."
 backend_python=${BACKEND_PYTHON:-.venv/bin/python}
 cloud_python=${CLOUD_PYTHON:-private/mcp-venv/bin/python}
+if [ -n "${HEALTHSYNC_UPSTREAM_REF:-}" ]; then
+    "$backend_python" scripts/check_upstream_core.py "$HEALTHSYNC_UPSTREAM_REF"
+fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 export HEALTHBRIDGE_CONTRACT_OUTPUT="$work/current-swift.json"

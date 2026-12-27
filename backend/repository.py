@@ -27,7 +27,6 @@ from sqlalchemy.sql.elements import ColumnElement
 
 from .config import Settings
 from .models import (
-    DeletionTombstone,
     AccessTokenRecord,
     DeviceRecord,
     HealthMetricRecord,
@@ -235,7 +234,6 @@ def delete_hosted_workspace_rows(db: Session, workspace_id: str) -> None:
     # Children go first, then the workspace itself. Route deletion receipts are removed by the
     # workspace foreign key's ON DELETE CASCADE.
     for model in (
-        DeletionTombstone,
         HealthMetricRecord,
         HealthWorkoutRecord,
         HealthWorkoutRouteExportRecord,
@@ -444,10 +442,6 @@ def persist_postgres_sync_records(
     workout_table = HealthWorkoutRecord.__table__
     metric_ids = sorted({item.id for item in payload.deletions if item.kind == "metric"})
     workout_ids = sorted({item.id for item in payload.deletions if item.kind == "workout"})
-    # A delete and replacement in one upload is an upstream edit. A standalone
-    # deletion must also block any future replay, including a different export ID.
-    remember_deletions(db, workspace_id, payload, "metric", metric_ids, payload.metrics)
-    remember_deletions(db, workspace_id, payload, "workout", workout_ids, payload.workouts)
     deleted = delete_postgres_sync_records(db, metric_table, workspace_id, payload, metric_ids)
     deleted += delete_postgres_sync_records(db, workout_table, workspace_id, payload, workout_ids)
     duplicates = upsert_postgres_sync_records(
@@ -457,21 +451,6 @@ def persist_postgres_sync_records(
         db, workout_table, workspace_id, payload, payload.workouts
     )
     return deleted, duplicates
-
-
-def remember_deletions(
-    db: Session, workspace_id: str, payload: SyncPayloadIn, kind: str, ids: list[str],
-    records: list[HealthMetricIn] | list[HealthWorkoutIn],
-) -> None:
-    if not ids:
-        return
-    removed = sorted(set(ids).difference(record.id for record in records))
-    for start in range(0, len(removed), POSTGRES_INGEST_CHUNK_SIZE):
-        rows = [
-            dict(workspace_id=workspace_id, device_id=payload.device_id, kind=kind, id=key)
-            for key in removed[start : start + POSTGRES_INGEST_CHUNK_SIZE]
-        ]
-        db.execute(pg_insert(DeletionTombstone).values(rows).on_conflict_do_nothing())
 
 
 def sync_record_scope(
@@ -515,16 +494,6 @@ def upsert_postgres_sync_records(
     duplicates = 0
     for start in range(0, len(ids), POSTGRES_INGEST_CHUNK_SIZE):
         chunk = ids[start : start + POSTGRES_INGEST_CHUNK_SIZE]
-        tomb = DeletionTombstone.__table__
-        kind = "metric" if table is HealthMetricRecord.__table__ else "workout"
-        blocked = set(db.scalars(select(tomb.c.id).where(
-            *sync_record_scope(tomb, workspace_id, payload.device_id),
-            tomb.c.kind == kind, tomb.c.id.in_(chunk),
-        )))
-        duplicates += len(blocked)
-        chunk = [key for key in chunk if key not in blocked]
-        if not chunk:
-            continue
         query = select(func.count()).select_from(table).where(*scope, table.c.id.in_(chunk))
         duplicates += db.execute(query).scalar_one()
         rows = [
@@ -561,14 +530,6 @@ def persist_sync_payload_deletions(
     """Delete the records that the device reports as deleted and return how many existed."""
     deleted = 0
     for deletion in payload.deletions:
-        # Late uploads must never recreate a deleted HealthKit UUID.
-        key = (workspace_id, payload.device_id, deletion.kind, deletion.id)
-        if db.get(DeletionTombstone, key) is None:
-            db.add(DeletionTombstone(
-                workspace_id=workspace_id, device_id=payload.device_id,
-                kind=deletion.kind, id=deletion.id,
-            ))
-            db.flush()
         if deletion.kind == "workout":
             model = HealthWorkoutRecord
         else:
@@ -596,10 +557,6 @@ def persist_sync_payload_metrics(
     assert len(export_id) == EXPORT_ID_LENGTH
     duplicates = 0
     for metric in payload.metrics:
-        key = (workspace_id, payload.device_id, "metric", metric.id)
-        if db.get(DeletionTombstone, key) is not None:
-            duplicates += 1
-            continue
         record = db.get(HealthMetricRecord, (workspace_id, payload.device_id, metric.id))
         if record is None:
             db.add(
@@ -643,10 +600,6 @@ def persist_sync_payload_workouts(
     assert len(export_id) == EXPORT_ID_LENGTH
     duplicates = 0
     for workout in payload.workouts:
-        key = (workspace_id, payload.device_id, "workout", workout.id)
-        if db.get(DeletionTombstone, key) is not None:
-            duplicates += 1
-            continue
         record = db.get(HealthWorkoutRecord, (workspace_id, payload.device_id, workout.id))
         if record is None:
             db.add(

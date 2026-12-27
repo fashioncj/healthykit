@@ -3,7 +3,7 @@ import os
 from pathlib import Path
 import secrets
 from backend.database import create_engine_for_url
-from backend.models import Base
+from backend.healthbridge import Base
 
 root = Path(__file__).resolve().parents[1]
 config = root / '.env.local'

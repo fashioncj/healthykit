@@ -1,6 +1,7 @@
 from datetime import datetime
 from typing import Literal
 from uuid import UUID
+from backend.schemas import SYNC_PAYLOAD_RECORDS_MAX
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import BaseModel, Field, AwareDatetime, ConfigDict, model_validator
 
@@ -61,14 +62,14 @@ class Batch(BaseModel):
     source: str = Field(max_length=200)
     schema_version: Literal[1, 2]
     date_range: DateRange
-    metrics: list[Metric] = Field(default_factory=list,max_length=1000)
-    workouts: list[Workout] = Field(default_factory=list,max_length=1000)
-    deletions: list[Deletion] = Field(default_factory=list,max_length=1000)
+    metrics: list[Metric] = Field(default_factory=list,max_length=SYNC_PAYLOAD_RECORDS_MAX)
+    workouts: list[Workout] = Field(default_factory=list,max_length=SYNC_PAYLOAD_RECORDS_MAX)
+    deletions: list[Deletion] = Field(default_factory=list,max_length=SYNC_PAYLOAD_RECORDS_MAX)
 
     @model_validator(mode='after')
     def valid(self):
         try: ZoneInfo(self.timezone)
         except (ValueError,ZoneInfoNotFoundError): raise ValueError('Unknown timezone')
-        if len(self.metrics)+len(self.workouts)+len(self.deletions)>1000:
+        if len(self.metrics)+len(self.workouts)+len(self.deletions)>SYNC_PAYLOAD_RECORDS_MAX:
             raise ValueError('Batch too large')
         return self

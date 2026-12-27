@@ -3,7 +3,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PORT=8080
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt && useradd --system --uid 10001 app
-COPY app.py models.py main.py remote_mcp.py oauth_store.py official_storage.py ./
+COPY app.py models.py main.py remote_mcp.py oauth_store.py official_storage.py route_store.py ./
 COPY backend ./backend
 USER 10001
 EXPOSE 8080
