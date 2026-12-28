@@ -101,7 +101,7 @@ def migrate_postgres(engine: Engine, url: str) -> None:
 def pg_client(postgres):
     engine, url = postgres
     with engine.begin() as connection:
-        connection.execute(text("TRUNCATE workspaces, devices CASCADE"))
+        connection.execute(text("TRUNCATE workspaces, devices, deletion_tombstones CASCADE"))
     app = create_app(
         Settings(
             database_url=url,
@@ -290,3 +290,17 @@ def benchmark_requests(engine, client, batches, phase, expected) -> None:
         f"p50={median(timings):.2f} ms p95={quantiles(timings, n=100)[94]:.2f} ms "
         f"response={expected} state_sha256={sha256(state.encode()).hexdigest()}"
     )
+
+
+def test_delayed_batch_cannot_resurrect_deleted_records(pg_client):
+    client, engine = pg_client
+    original = payload_for(91)
+    deleted = [
+        {"kind": kind, "id": original[kind + "s"][0]["id"]}
+        for kind in ("metric", "workout")
+    ]
+    batch = dict(original, metrics=[], workouts=[], export_id=str(UUID(int=92)), deletions=deleted)
+    assert post(client, batch, 200) == result(0, 0, 0)
+    assert post(client, original, 200) == result(2, 2, 0)
+    assert not all_rows(engine, HealthMetricRecord)
+    assert not all_rows(engine, HealthWorkoutRecord)
