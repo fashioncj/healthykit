@@ -20,6 +20,7 @@ class Settings:
     # The default and the maximum number of items in one page of a list endpoint.
     default_page_size: int = 100
     max_page_size: int = 500
+    read_token: str = ""
 
     def __post_init__(self) -> None:
         # Page sizes come from code, never from the environment, so a bad pair is a bug.
@@ -44,7 +45,11 @@ class Settings:
                 raise RuntimeError(
                     "HOSTED_PUBLIC_BASE_URL is required when hosted provisioning is enabled."
                 )
+        read_token = os.environ.get("READ_TOKEN", "").strip()
+        if not read_token or read_token == api_token:
+            raise RuntimeError("READ_TOKEN must be nonempty and different from API_TOKEN.")
         return cls(
+            read_token=read_token,
             database_url=database_url,
             api_token=api_token,
             token_hash_secret=token_hash_secret,
