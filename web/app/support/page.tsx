@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import { Icon } from "@/components/Icon";
 import { SiteFooter, SiteHeader } from "@/components/SiteChrome";
 import { assert } from "@/lib/assert";
+import { healthCategories, healthTypeCount } from "@/lib/healthTypes";
 import { absoluteUrl, APP_STORE_URL, CONTACT_EMAIL, GITHUB_URL } from "@/lib/site";
 
 const pageTitle = "Docs & Support";
@@ -67,23 +68,15 @@ function SupportHero() {
   return (
     <section className="kb-hero" aria-labelledby="kb-title">
       <div className="lp-shell">
-        <p className="lp-kicker">Docs &amp; Support</p>
         <h1 id="kb-title">Everything you need to sync Apple Health.</h1>
         <p className="lp-lede">
-          Guides for setting up HealthSync, running your own backend, understanding the data
-          format, and fixing common issues. Still stuck? Email us anytime.
+          Setup, your own backend, the data format, and common fixes. Still stuck? Email us.
         </p>
         <div className="kb-quick">
           {quickLinks.map((link) => (
             <a className="kb-quick-card" href={link.href} key={link.title}>
-              <div className="lp-card-icon">
-                <Icon name={link.icon} />
-              </div>
-              <div>
-                <strong>{link.title}</strong>
-                <span>{link.body}</span>
-              </div>
-              <Icon name="arrow" />
+              <strong>{link.title}</strong>
+              <span>{link.body}</span>
             </a>
           ))}
         </div>
@@ -222,10 +215,8 @@ function SupportDataTypes() {
     <section id="data-types" aria-labelledby="data-title">
       <h2 id="data-title">Data types &amp; export format</h2>
       <p>
-        HealthSync supports 180+ Apple Health types across 11 categories: Activity, Heart,
-        Body, Sleep &amp; Mindfulness, Nutrition, Respiratory, Mobility, Hearing &amp;
-        Environment, Clinical, Reproductive Health, and Symptoms &amp; Events, plus
-        Workouts.
+        HealthSync supports {healthTypeCount} Apple Health types in {healthCategories.length}{" "}
+        categories. <a href="/#data-types">See them all</a>.
       </p>
       <ul className="kb-list">
         <li>
@@ -256,25 +247,21 @@ function SupportBackground() {
       <p>HealthSync combines three wake-up paths to keep data current:</p>
       <div className="kb-mini-grid">
         <div>
-          <Icon name="heart" />
           <strong>HealthKit delivery</strong>
           <span>Wakes the app when Apple Health saves or deletes selected samples.</span>
         </div>
         <div>
-          <Icon name="calendar" />
           <strong>Scheduled refresh</strong>
           <span>Hourly or daily best-effort background refresh, set in Settings.</span>
         </div>
         <div>
-          <Icon name="sync" />
           <strong>Catch-up on open</strong>
           <span>Every time you open the app, queued and recent changes are synced.</span>
         </div>
       </div>
       <p>
-        iOS controls when background work actually runs, so timing is not exact. Manual sync
-        and backfill are always the reliable paths. Successful batches are pruned from the
-        device after 7 days; failed ones stay queued until they upload.
+        iOS decides when background work runs, so run a manual sync when timing matters. Sent
+        batches are removed from the device after 7 days; failed ones stay queued.
       </p>
     </section>
   );
@@ -428,19 +415,16 @@ const toc = [
 const quickLinks = [
   {
     href: "/docs",
-    icon: "book",
     title: "Setup guides",
     body: "Step-by-step server and agent guides."
   },
   {
     href: "#api",
-    icon: "code",
     title: "API reference",
     body: "Endpoints, headers, and the JSON payload."
   },
   {
     href: "#troubleshooting",
-    icon: "message",
     title: "Get help",
     body: "Common fixes and how to contact us."
   }

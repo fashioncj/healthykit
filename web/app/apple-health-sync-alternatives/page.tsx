@@ -1,5 +1,4 @@
 import type { Metadata } from "next";
-import Image from "next/image";
 import { SiteFooter, SiteHeader } from "@/components/SiteChrome";
 import { assert } from "@/lib/assert";
 import { absoluteUrl, APP_STORE_URL, ORGANIZATION_ID } from "@/lib/site";
@@ -68,7 +67,6 @@ function AlternativesHero() {
     <section className="resource-hero" aria-labelledby="alternatives-title">
       <div className="resource-shell resource-hero-grid">
         <div>
-          <p className="resource-kicker">Apple Health sync alternatives</p>
           <h1 id="alternatives-title">Compare Apple Health sync options for private APIs.</h1>
           <p className="resource-lede">
             HealthSync is built for a narrow use case: reading selected Apple Health data through
@@ -95,7 +93,6 @@ function AlternativesHero() {
 function AlternativesHeroProof() {
   return (
     <div className="resource-proof" aria-label="HealthSync positioning">
-      <Image src="/healthsync-logo.png" alt="" width={92} height={92} priority />
       <dl>
         <div>
           <dt>Focus</dt>
@@ -122,7 +119,6 @@ function AlternativesComparison() {
   return (
     <section className="resource-band muted" id="comparison" aria-labelledby="comparison-title">
       <div className="resource-shell">
-        <p className="resource-kicker">Comparison</p>
         <h2 id="comparison-title">Not every Apple Health export tool solves private API sync.</h2>
         <div className="comparison-table" role="table" aria-label="Apple Health sync alternatives">
           <div className="comparison-row comparison-head" role="row">
@@ -167,12 +163,10 @@ function AlternativesPrivateApiFit() {
     <section className="resource-band" id="private-api" aria-labelledby="fit-title">
       <div className="resource-shell resource-list-grid">
         <div>
-          <p className="resource-kicker">Private API fit</p>
           <h2 id="fit-title">Choose HealthSync when backend ownership is the point.</h2>
           <p className="resource-support">
-            If you only need a file export, spreadsheet, webhook automation, or cross-service
-            fitness sync, another tool may be better. HealthSync is for users who want HealthKit
-            data to land in their own API with predictable payloads and local control.
+            If you only need a file export, a spreadsheet, or a sync between fitness services,
+            another tool may be better.
           </p>
         </div>
         <ul className="resource-list">
@@ -190,24 +184,16 @@ function AlternativesSearchContext() {
     <section className="resource-band muted" aria-labelledby="search-title">
       <div className="resource-shell resource-columns">
         <div>
-          <p className="resource-kicker">Search context</p>
           <h2 id="search-title">The HealthSync name is shared by other apps.</h2>
         </div>
         <div className="resource-copy">
           <p>
-            Search results for Apple Health sync include other products with similar names,
-            including <a href="https://healthsync.app/about/">Health Sync by appyhapps</a>. This
-            page uses the more precise phrase <strong>Apple Health to private API</strong> so users
-            can distinguish this project from consumer fitness-sync products.
+            <a href="https://healthsync.app/about/">Health Sync by appyhapps</a> is a different
+            product. This page is about <strong>Apple Health to private API</strong> sync.
           </p>
           <p>
-            Comparison details are based on the linked public product documentation and were
-            reviewed on August 5, 2026. Features and prices can change; check each product's
-            source before deciding.
-          </p>
-          <p>
-            For implementation details, supported data types, and the HealthKit permission model,
-            use the primary{" "}
+            The comparison comes from the linked product pages, reviewed on August 5, 2026. For
+            details on HealthSync, read the{" "}
             <a href="/apple-health-app-sync">HealthSync Apple Health app sync guide</a>.
           </p>
         </div>
